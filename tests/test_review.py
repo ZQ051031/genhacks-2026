@@ -1,5 +1,7 @@
 import json
 import os
+import shutil
+import stat
 import subprocess
 import sys
 from concurrent.futures import ThreadPoolExecutor
@@ -68,7 +70,7 @@ def test_external_changes_invalidate_approval(review_case):
     assert path.read_text() == changed
 
 
-def test_concurrent_editor_save_is_not_overwritten_during_apply(tmp_path, monkeypatch):
+def test_concurrent_editor_save_is_not_overwritten_during_apply(tmp_path, monkeypatch, isolated_recovery):
     real_rename = Path.rename
     real_link = os.link
     timings = ["before_detach", "before_install"]
@@ -122,13 +124,18 @@ def test_concurrent_editor_save_is_not_overwritten_during_apply(tmp_path, monkey
             if timing == "open_handle":
                 approval.result(timeout=5)
             else:
-                with pytest.raises(ReviewError, match="file changed.*Recovery copies:"):
+                with pytest.raises(ReviewError, match="file changed.*Recovery copies:") as conflict:
                     approval.result(timeout=5)
 
-        recovery, = project.glob(".patchpilot-*")
+        latest = store.find(store.load(), identifier)
+        if timing == "open_handle":
+            recovery = Path(latest["recovery"])
+        else:
+            recovery = Path(str(conflict.value).rsplit("Recovery copies: ", 1)[1])
+        assert recovery.parent == isolated_recovery
         candidate = (recovery / "after").read_bytes()
         assert b"_pp_hashlib.sha256" in candidate
-        status = store.find(store.load(), identifier)["status"]
+        status = latest["status"]
         if timing == "open_handle":
             assert path.read_bytes() == candidate
             assert (recovery / "before").read_bytes() == editor_content
@@ -136,6 +143,42 @@ def test_concurrent_editor_save_is_not_overwritten_during_apply(tmp_path, monkey
         else:
             assert path.read_bytes() == editor_content
             assert status == "approved"
+
+
+@pytest.mark.skipif(shutil.which("git") is None, reason="Git is needed to verify the worktree listing")
+def test_credential_recovery_is_private_and_outside_git_worktree(tmp_path, monkeypatch):
+    project = tmp_path / "checkout"
+    source = project / "src"
+    source.mkdir(parents=True)
+    subprocess.run(["git", "init", "-q", str(project)], check=True)
+    target = source / "app.py"
+    original = b"API_KEY = 'FAKE_RECOVERY_FIXTURE'\n"
+    target.write_bytes(original)
+    store = Store(tmp_path / "review-state")
+    state = store.scan(str(source))
+    finding, = state["findings"]
+    store.decide(state, finding["id"], "approved")
+
+    monkeypatch.setenv("PATCHPILOT_RECOVERY_DIR", str(project / "outside-scan-but-inside-git"))
+    with pytest.raises(ReviewError, match="outside the project and any Git worktree"):
+        store.apply(state, finding["id"])
+    assert target.read_bytes() == original
+
+    monkeypatch.delenv("PATCHPILOT_RECOVERY_DIR")
+    state_home = tmp_path / "user-state"
+    monkeypatch.setenv("XDG_STATE_HOME", str(state_home))
+    store.apply(state, finding["id"])
+    recovery = Path(store.find(state, finding["id"])["recovery"])
+    assert recovery.parent == state_home / "patchpilot" / "recovery"
+    assert (recovery / "before").read_bytes() == original
+    if os.name == "posix":
+        assert stat.S_IMODE(recovery.stat().st_mode) == 0o700
+        assert stat.S_IMODE(recovery.parent.stat().st_mode) == 0o700
+    assert b"FAKE_RECOVERY_FIXTURE" not in target.read_bytes()
+    listing = subprocess.check_output(
+        ["git", "-C", str(project), "status", "--short", "--untracked-files=all"], text=True
+    )
+    assert listing.splitlines() == ["?? src/app.py"]
 
 
 def test_overlapping_approved_edits_require_rescan(tmp_path):

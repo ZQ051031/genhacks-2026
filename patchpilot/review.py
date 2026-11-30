@@ -32,8 +32,29 @@ def atomic_write(path, data, mode=0o600):
             temporary.unlink(missing_ok=True)
 
 
-def publish_source(target, expected, updated):
-    recovery = Path(tempfile.mkdtemp(prefix=".patchpilot-", dir=target.parent))
+def recovery_directory(project, target):
+    override = os.environ.get("PATCHPILOT_RECOVERY_DIR")
+    base = Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local" / "state")
+    directory = Path(override) if override else base / "patchpilot" / "recovery"
+    directory = directory.expanduser().resolve()
+    if directory.is_relative_to(project) or any(
+        os.path.lexists(parent / ".git") for parent in (directory, *directory.parents)
+    ):
+        raise ReviewError("Set PATCHPILOT_RECOVERY_DIR to a private directory outside the project and any Git worktree.")
+    directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+    info = directory.stat()
+    if os.name == "posix" and (info.st_uid != os.getuid() or stat.S_IMODE(info.st_mode) & 0o077):
+        raise ReviewError(f"Recovery directory must be owned by you and private (mode 0700): {directory}")
+    if info.st_dev != target.parent.stat().st_dev:
+        raise ReviewError(
+            "Recovery and source must be on the same filesystem. Set PATCHPILOT_RECOVERY_DIR "
+            f"to a private directory outside the project on that filesystem. Configured recovery: {directory}"
+        )
+    return Path(tempfile.mkdtemp(prefix="apply-", dir=directory))
+
+
+def publish_source(target, expected, updated, project):
+    recovery = recovery_directory(project, target)
     before, after, staged, probe = (recovery / name for name in ("before", "after", "staged", "probe"))
     detached = installed = False
     try:
@@ -198,7 +219,7 @@ class Store:
             updated = candidate.encode(encoding)
         except (SyntaxError, UnicodeError):
             raise ReviewError("This patch no longer produces valid Python; rescan before applying.") from None
-        recovery = publish_source(target, snapshot["sha256"], updated)
+        recovery = publish_source(target, snapshot["sha256"], updated, root)
         snapshot["sha256"] = digest(updated)
         finding["status"] = "applied"
         finding["recovery"] = str(recovery)
