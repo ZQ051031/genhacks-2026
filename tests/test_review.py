@@ -1,7 +1,11 @@
 import json
+import os
 import subprocess
 import sys
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import nullcontext
 from pathlib import Path
+from threading import Event
 
 import pytest
 
@@ -62,6 +66,76 @@ def test_external_changes_invalidate_approval(review_case):
     with pytest.raises(ReviewError, match="file changed"):
         store.apply(state, item["id"])
     assert path.read_text() == changed
+
+
+def test_concurrent_editor_save_is_not_overwritten_during_apply(tmp_path, monkeypatch):
+    real_rename = Path.rename
+    real_link = os.link
+    timings = ["before_detach", "before_install"]
+    if os.name != "nt":
+        timings.append("open_handle")
+    for timing in timings:
+        project = tmp_path / timing
+        project.mkdir()
+        path = project / "sample.py"
+        path.write_bytes(b"import hashlib\nfingerprint = hashlib.md5(b'data')\n")
+        store = Store(project / ".state")
+        state = store.scan(str(project))
+        identifier = state["findings"][0]["id"]
+        entered, saved = Event(), Event()
+        editor_draft = path.with_suffix(".draft")
+        editor_content = path.read_bytes() + b"# saved by the editor\n"
+        editor_draft.write_bytes(editor_content)
+
+        def wait_for_editor():
+            entered.set()
+            assert saved.wait(5)
+
+        def save_before_detach(source, destination):
+            if source == path and timing == "before_detach":
+                wait_for_editor()
+            return real_rename(source, destination)
+
+        def save_before_install(source, destination, **options):
+            if source.name == "staged" and destination == path and timing != "before_detach":
+                wait_for_editor()
+            return real_link(source, destination, **options)
+
+        def approve_and_apply():
+            store.decide(state, identifier, "approved")
+            store.apply(state, identifier)
+
+        editor_file = path.open("r+b") if timing == "open_handle" else nullcontext()
+        with monkeypatch.context() as hooks, editor_file as editor, ThreadPoolExecutor(max_workers=1) as executor:
+            hooks.setattr(Path, "rename", save_before_detach)
+            hooks.setattr(os, "link", save_before_install)
+            approval = executor.submit(approve_and_apply)
+            try:
+                assert entered.wait(5)
+                if timing == "open_handle":
+                    editor.write(editor_content)
+                    editor.flush()
+                else:
+                    editor_draft.replace(path)
+            finally:
+                saved.set()
+            if timing == "open_handle":
+                approval.result(timeout=5)
+            else:
+                with pytest.raises(ReviewError, match="file changed.*Recovery copies:"):
+                    approval.result(timeout=5)
+
+        recovery, = project.glob(".patchpilot-*")
+        candidate = (recovery / "after").read_bytes()
+        assert b"_pp_hashlib.sha256" in candidate
+        status = store.find(store.load(), identifier)["status"]
+        if timing == "open_handle":
+            assert path.read_bytes() == candidate
+            assert (recovery / "before").read_bytes() == editor_content
+            assert status == "applied"
+        else:
+            assert path.read_bytes() == editor_content
+            assert status == "approved"
 
 
 def test_overlapping_approved_edits_require_rescan(tmp_path):

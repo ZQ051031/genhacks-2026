@@ -32,6 +32,49 @@ def atomic_write(path, data, mode=0o600):
             temporary.unlink(missing_ok=True)
 
 
+def publish_source(target, expected, updated):
+    recovery = Path(tempfile.mkdtemp(prefix=".patchpilot-", dir=target.parent))
+    before, after, staged, probe = (recovery / name for name in ("before", "after", "staged", "probe"))
+    detached = installed = False
+    try:
+        atomic_write(after, updated)
+        atomic_write(staged, updated)
+        os.link(staged, probe)
+        probe.unlink()
+        target.rename(before)
+        detached = True
+        mode = before.lstat().st_mode
+        if not stat.S_ISREG(mode) or digest(before.read_bytes()) != expected:
+            raise ReviewError("The file changed while applying the patch; rescan before applying.")
+        staged.chmod(stat.S_IMODE(mode) & 0o777)
+        # Link only into a vacant path. An editor's replacement must never be overwritten.
+        os.link(staged, target)
+        installed = True
+        if digest(target.read_bytes()) != digest(updated):
+            raise ReviewError("The file changed while applying the patch; rescan before applying.")
+    except (OSError, ReviewError) as error:
+        reason = ("The file changed while applying the patch; rescan before applying."
+                  if isinstance(error, FileExistsError) else str(error))
+        where = f" Recovery copies: {recovery}" if detached else ""
+        raise ReviewError(f"{reason}{where}") from error
+    finally:
+        try:
+            if detached and not installed:
+                try:
+                    os.link(before, target, follow_symlinks=False)
+                except FileExistsError:
+                    pass
+                except OSError as error:
+                    raise ReviewError(f"Could not restore {target}. Recovery copies: {recovery}") from error
+        finally:
+            staged.unlink(missing_ok=True)
+            if not detached:
+                probe.unlink(missing_ok=True)
+                after.unlink(missing_ok=True)
+                recovery.rmdir()
+    return recovery
+
+
 def state_home():
     return Path(os.environ.get("PATCHPILOT_HOME", Path.home() / ".patchpilot")).expanduser().resolve()
 
@@ -155,10 +198,9 @@ class Store:
             updated = candidate.encode(encoding)
         except (SyntaxError, UnicodeError):
             raise ReviewError("This patch no longer produces valid Python; rescan before applying.") from None
-        if digest(target.read_bytes()) != snapshot["sha256"]:
-            raise ReviewError("The file changed while applying this patch; rescan before applying.")
-        atomic_write(target, updated, stat.S_IMODE(target.stat().st_mode) & 0o777)
+        recovery = publish_source(target, snapshot["sha256"], updated)
         snapshot["sha256"] = digest(updated)
         finding["status"] = "applied"
+        finding["recovery"] = str(recovery)
         self.save(state)
         return target

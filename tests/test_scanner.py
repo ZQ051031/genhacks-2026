@@ -22,7 +22,7 @@ from patchpilot.scanner import scan_source, scan_tree
             cx = db.connect(":memory:")
             def users(name):
                 return cx.execute(f"SELECT name FROM users WHERE name = '{name}'")
-        """), "SQL injection", "(format(name),)"),
+        """), "SQL injection", "('{}'.format(name),)"),
         ("API_KEY = 'FAKE_TEST_VALUE'", "Hardcoded credential", "environ['API_KEY']"),
         ("from pickle import loads as decode\nvalue = decode(payload)", "Unsafe deserialization", "_pp_json.loads(payload)"),
         ("result = eval(payload)", "Unsafe deserialization", "_pp_json.loads(payload)"),
@@ -144,6 +144,38 @@ def test_parameterized_sql_preserves_text_conversion_for_quoted_values():
         exec(code, namespace)
         namespace["cx"].execute("INSERT INTO users VALUES (?)", (str(value),))
         assert namespace["users"](value) == [(str(value),)]
+        namespace["cx"].close()
+
+
+def test_parameterized_sql_works_with_a_parameter_named_format(tmp_path):
+    source = dedent("""
+        import sqlite3
+        cx = sqlite3.connect(":memory:")
+        cx.execute("CREATE TABLE users (name TEXT)")
+        def users(format):
+            return cx.execute(f"SELECT name FROM users WHERE name = '{format}'").fetchall()
+    """)
+    target = tmp_path / "sample.py"
+    target.write_text(source)
+    store = Store(tmp_path / ".state")
+    state = store.scan(str(tmp_path))
+    finding, = state["findings"]
+    store.decide(state, finding["id"], "approved")
+    store.apply(state, finding["id"])
+    repaired = target.read_text()
+    for program in (source, repaired):
+        namespace = {}
+        exec(compile(program, str(target), "exec"), namespace)
+        with namespace["cx"] as connection:
+            connection.execute("INSERT INTO users VALUES (?)", ("Alice",))
+            connection.execute("INSERT INTO users VALUES (?)", ("O'Brien",))
+            assert namespace["users"]("Alice") == [("Alice",)]
+            if program == repaired:
+                assert namespace["users"]("O'Brien") == [("O'Brien",)]
+                assert "WHERE name = ?" in repaired
+            else:
+                with pytest.raises(namespace["sqlite3"].OperationalError):
+                    namespace["users"]("O'Brien")
         namespace["cx"].close()
 
 

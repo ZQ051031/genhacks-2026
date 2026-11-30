@@ -93,6 +93,7 @@ def main(argv=None):
                 try:
                     target = store.apply(state, finding_id)
                     safe_print(f"Applied {finding_id}: {target}")
+                    safe_print(f"Recovery copies: {store.find(state, finding_id)['recovery']}")
                 except (ReviewError, OSError) as error:
                     safe_print(f"{finding_id}: {error}", file=sys.stderr)
                     failures += 1
