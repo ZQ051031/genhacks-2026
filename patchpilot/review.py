@@ -56,14 +56,13 @@ def recovery_directory(project, target):
 def publish_source(target, expected, updated, project):
     recovery = recovery_directory(project, target)
     before, after, staged, probe = (recovery / name for name in ("before", "after", "staged", "probe"))
-    detached = installed = False
+    installed = False
     try:
         atomic_write(after, updated)
         atomic_write(staged, updated)
         os.link(staged, probe)
         probe.unlink()
         target.rename(before)
-        detached = True
         mode = before.lstat().st_mode
         if not stat.S_ISREG(mode) or digest(before.read_bytes()) != expected:
             raise ReviewError("The file changed while applying the patch; rescan before applying.")
@@ -76,9 +75,10 @@ def publish_source(target, expected, updated, project):
     except (OSError, ReviewError) as error:
         reason = ("The file changed while applying the patch; rescan before applying."
                   if isinstance(error, FileExistsError) else str(error))
-        where = f" Recovery copies: {recovery}" if detached else ""
+        where = f" Recovery copies: {recovery}" if os.path.lexists(before) else ""
         raise ReviewError(f"{reason}{where}") from error
     finally:
+        detached = os.path.lexists(before)
         try:
             if detached and not installed:
                 try:

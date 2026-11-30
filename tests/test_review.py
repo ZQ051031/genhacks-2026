@@ -181,6 +181,29 @@ def test_credential_recovery_is_private_and_outside_git_worktree(tmp_path, monke
     assert listing.splitlines() == ["?? src/app.py"]
 
 
+def test_interrupt_after_source_move_restores_original(review_case, monkeypatch, isolated_recovery):
+    path, store, state = review_case
+    original = path.read_bytes()
+    item = state["findings"][0]
+    store.decide(state, item["id"], "approved")
+    rename = Path.rename
+
+    def interrupt_after_detach(source, destination):
+        result = rename(source, destination)
+        if source == path:
+            raise KeyboardInterrupt
+        return result
+
+    monkeypatch.setattr(Path, "rename", interrupt_after_detach)
+    with pytest.raises(KeyboardInterrupt):
+        store.apply(state, item["id"])
+
+    assert path.read_bytes() == original
+    assert store.find(store.load(), item["id"])["status"] == "approved"
+    recovery, = isolated_recovery.glob("apply-*")
+    assert (recovery / "before").read_bytes() == original
+
+
 def test_overlapping_approved_edits_require_rescan(tmp_path):
     source = tmp_path / "sample.py"
     source.write_text("import hashlib, random\nvalue = hashlib.md5(random.choice(chars))\n")
