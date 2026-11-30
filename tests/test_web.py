@@ -1,8 +1,12 @@
 import http.client
 import json
 import re
-from threading import Thread
+from concurrent.futures import ThreadPoolExecutor, TimeoutError
+from pathlib import Path
+from threading import Event, Thread
 from urllib.parse import urlencode
+
+import pytest
 
 from patchpilot.web import make_server
 
@@ -71,3 +75,61 @@ def test_web_review_and_report_flow(tmp_path):
         finally:
             server.shutdown()
             thread.join()
+
+
+def test_shutdown_waits_for_source_install(tmp_path, monkeypatch):
+    project = tmp_path / "project"
+    project.mkdir()
+    target = project / "app.py"
+    target.write_text("ratio = 5 / 0\n")
+    moved, finish_apply, closing = Event(), Event(), Event()
+    rename = Path.rename
+
+    def pause_after_detach(source, destination):
+        result = rename(source, destination)
+        if source == target:
+            moved.set()
+            assert finish_apply.wait(5)
+        return result
+
+    monkeypatch.setattr(Path, "rename", pause_after_detach)
+    with make_server(tmp_path / "web-state", 0) as server, ThreadPoolExecutor(max_workers=2) as pool:
+        state = server.store.scan(str(project))
+        identifier = state["findings"][0]["id"]
+        server.store.decide(state, identifier, "approved")
+        thread = Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+
+        def request_apply():
+            connection = http.client.HTTPConnection(*server.server_address, timeout=5)
+            fields = {"csrf": server.token, "id": identifier, "run": state["run_id"], "action": "apply"}
+            try:
+                connection.request("POST", server.access_path + "/decision", urlencode(fields),
+                                   {"Content-Type": "application/x-www-form-urlencoded"})
+                response = connection.getresponse()
+                response.read()
+                return response.status
+            finally:
+                connection.close()
+
+        def close_server():
+            closing.set()
+            server.server_close()
+
+        try:
+            application = pool.submit(request_apply)
+            assert moved.wait(5)
+            assert not target.exists()
+            server.shutdown()
+            thread.join()
+            shutdown = pool.submit(close_server)
+            assert closing.wait(5)
+            with pytest.raises(TimeoutError):
+                shutdown.result(timeout=0.2)
+        finally:
+            finish_apply.set()
+            server.shutdown()
+            thread.join()
+        assert application.result(timeout=5) == 303
+        shutdown.result(timeout=5)
+        assert "raise ValueError" in target.read_text()

@@ -1,7 +1,13 @@
 import json
+import os
+import shutil
+import stat
 import subprocess
 import sys
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import nullcontext
 from pathlib import Path
+from threading import Event
 
 import pytest
 
@@ -62,6 +68,140 @@ def test_external_changes_invalidate_approval(review_case):
     with pytest.raises(ReviewError, match="file changed"):
         store.apply(state, item["id"])
     assert path.read_text() == changed
+
+
+def test_concurrent_editor_save_is_not_overwritten_during_apply(tmp_path, monkeypatch, isolated_recovery):
+    real_rename = Path.rename
+    real_link = os.link
+    timings = ["before_detach", "before_install"]
+    if os.name != "nt":
+        timings.append("open_handle")
+    for timing in timings:
+        project = tmp_path / timing
+        project.mkdir()
+        path = project / "sample.py"
+        path.write_bytes(b"import hashlib\nfingerprint = hashlib.md5(b'data')\n")
+        store = Store(project / ".state")
+        state = store.scan(str(project))
+        identifier = state["findings"][0]["id"]
+        entered, saved = Event(), Event()
+        editor_draft = path.with_suffix(".draft")
+        editor_content = path.read_bytes() + b"# saved by the editor\n"
+        editor_draft.write_bytes(editor_content)
+
+        def wait_for_editor():
+            entered.set()
+            assert saved.wait(5)
+
+        def save_before_detach(source, destination):
+            if source == path and timing == "before_detach":
+                wait_for_editor()
+            return real_rename(source, destination)
+
+        def save_before_install(source, destination, **options):
+            if source.name == "staged" and destination == path and timing != "before_detach":
+                wait_for_editor()
+            return real_link(source, destination, **options)
+
+        def approve_and_apply():
+            store.decide(state, identifier, "approved")
+            store.apply(state, identifier)
+
+        editor_file = path.open("r+b") if timing == "open_handle" else nullcontext()
+        with monkeypatch.context() as hooks, editor_file as editor, ThreadPoolExecutor(max_workers=1) as executor:
+            hooks.setattr(Path, "rename", save_before_detach)
+            hooks.setattr(os, "link", save_before_install)
+            approval = executor.submit(approve_and_apply)
+            try:
+                assert entered.wait(5)
+                if timing == "open_handle":
+                    editor.write(editor_content)
+                    editor.flush()
+                else:
+                    editor_draft.replace(path)
+            finally:
+                saved.set()
+            if timing == "open_handle":
+                approval.result(timeout=5)
+            else:
+                with pytest.raises(ReviewError, match="file changed.*Recovery copies:") as conflict:
+                    approval.result(timeout=5)
+
+        latest = store.find(store.load(), identifier)
+        if timing == "open_handle":
+            recovery = Path(latest["recovery"])
+        else:
+            recovery = Path(str(conflict.value).rsplit("Recovery copies: ", 1)[1])
+        assert recovery.parent == isolated_recovery
+        candidate = (recovery / "after").read_bytes()
+        assert b"_pp_hashlib.sha256" in candidate
+        status = latest["status"]
+        if timing == "open_handle":
+            assert path.read_bytes() == candidate
+            assert (recovery / "before").read_bytes() == editor_content
+            assert status == "applied"
+        else:
+            assert path.read_bytes() == editor_content
+            assert status == "approved"
+
+
+@pytest.mark.skipif(shutil.which("git") is None, reason="Git is needed to verify the worktree listing")
+def test_credential_recovery_is_private_and_outside_git_worktree(tmp_path, monkeypatch):
+    project = tmp_path / "checkout"
+    source = project / "src"
+    source.mkdir(parents=True)
+    subprocess.run(["git", "init", "-q", str(project)], check=True)
+    target = source / "app.py"
+    original = b"API_KEY = 'FAKE_RECOVERY_FIXTURE'\n"
+    target.write_bytes(original)
+    store = Store(tmp_path / "review-state")
+    state = store.scan(str(source))
+    finding, = state["findings"]
+    store.decide(state, finding["id"], "approved")
+
+    monkeypatch.setenv("PATCHPILOT_RECOVERY_DIR", str(project / "outside-scan-but-inside-git"))
+    with pytest.raises(ReviewError, match="outside the project and any Git worktree"):
+        store.apply(state, finding["id"])
+    assert target.read_bytes() == original
+
+    monkeypatch.delenv("PATCHPILOT_RECOVERY_DIR")
+    state_home = tmp_path / "user-state"
+    monkeypatch.setenv("XDG_STATE_HOME", str(state_home))
+    store.apply(state, finding["id"])
+    recovery = Path(store.find(state, finding["id"])["recovery"])
+    assert recovery.parent == state_home / "patchpilot" / "recovery"
+    assert (recovery / "before").read_bytes() == original
+    if os.name == "posix":
+        assert stat.S_IMODE(recovery.stat().st_mode) == 0o700
+        assert stat.S_IMODE(recovery.parent.stat().st_mode) == 0o700
+    assert b"FAKE_RECOVERY_FIXTURE" not in target.read_bytes()
+    listing = subprocess.check_output(
+        ["git", "-C", str(project), "status", "--short", "--untracked-files=all"], text=True
+    )
+    assert listing.splitlines() == ["?? src/app.py"]
+
+
+def test_interrupt_after_source_move_restores_original(review_case, monkeypatch, isolated_recovery):
+    path, store, state = review_case
+    original = path.read_bytes()
+    item = state["findings"][0]
+    store.decide(state, item["id"], "approved")
+    rename = Path.rename
+
+    def interrupt_after_detach(source, destination):
+        result = rename(source, destination)
+        if source == path:
+            raise KeyboardInterrupt
+        return result
+
+    monkeypatch.setattr(Path, "rename", interrupt_after_detach)
+    with pytest.raises(KeyboardInterrupt):
+        store.apply(state, item["id"])
+
+    assert path.read_bytes() == original
+    assert store.find(store.load(), item["id"])["status"] == "approved"
+    recovery, = isolated_recovery.glob("apply-*")
+    assert (recovery / "before").read_bytes() == original
 
 
 def test_overlapping_approved_edits_require_rescan(tmp_path):

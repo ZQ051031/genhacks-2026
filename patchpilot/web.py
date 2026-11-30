@@ -2,8 +2,10 @@
 
 import hmac
 import secrets
+from contextlib import contextmanager
 from html import escape
-from http.server import BaseHTTPRequestHandler, HTTPServer
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from threading import Condition
 from urllib.parse import parse_qs
 
 from .reports import render, summary, summary_text
@@ -31,7 +33,7 @@ def page(state, token, access_path, error=""):
     token_field = f'<input type="hidden" name="csrf" value="{escape(token)}">'
     parts = [
         '<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">',
-        f"<title>PatchPilot · Review workspace</title><style>{STYLE}</style><main>",
+        f'<title>PatchPilot · Review workspace</title><link rel="icon" href="data:,"><style>{STYLE}</style><main>',
         '<header><span class="eyebrow">GENHACKS 2026 · LOCAL CODE REVIEW</span><h1>PatchPilot</h1>',
         '<p class="muted">Scan Python, inspect the evidence, and decide exactly what changes.</p></header>',
         f'<section class="panel"><form method="post" action="{access_path}/scan">',
@@ -67,6 +69,8 @@ def page(state, token, access_path, error=""):
             if item["redacted"]:
                 parts.append("<p>The credential is redacted; PatchPilot verifies the original file before editing.</p>")
             parts.append(f'<pre>{escape(item["patch"])}</pre>')
+            if item.get("recovery"):
+                parts.append(f'<p>Recovery copies: <code>{escape(item["recovery"])}</code></p>')
             if status != "applied":
                 parts.extend([
                     f'<form method="post" action="{access_path}/decision" class="row">', token_field,
@@ -93,9 +97,9 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Content-Type", content_type)
         self.send_header("Content-Length", str(len(data)))
         self.send_header("Cache-Control", "no-store")
-        self.send_header("Referrer-Policy", "no-referrer")
+        self.send_header("Referrer-Policy", "strict-origin")
         self.send_header("X-Content-Type-Options", "nosniff")
-        self.send_header("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'")
+        self.send_header("Content-Security-Policy", "default-src 'none'; img-src data:; style-src 'unsafe-inline'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'")
         for name, value in headers:
             self.send_header(name, value)
         self.end_headers()
@@ -174,7 +178,8 @@ class Handler(BaseHTTPRequestHandler):
                 identifier = fields.get("id", [""])[0]
                 action = fields.get("action", [""])[0]
                 if action == "apply":
-                    store.apply(state, identifier)
+                    with self.server.applying():
+                        store.apply(state, identifier)
                 else:
                     store.decide(state, identifier, action)
                 anchor = f"#{identifier}"
@@ -187,8 +192,35 @@ class Handler(BaseHTTPRequestHandler):
         self.respond(303, headers=[("Location", f"{self.server.access_path}/{anchor}")])
 
 
+class ReviewServer(ThreadingHTTPServer):
+    def __init__(self, address):
+        self._apply_condition = Condition()
+        self._active_applies = 0
+        self._closing = False
+        super().__init__(address, Handler)
+
+    @contextmanager
+    def applying(self):
+        with self._apply_condition:
+            if self._closing:
+                raise ReviewError("The server is shutting down; no new patches can be applied.")
+            self._active_applies += 1
+        try:
+            yield
+        finally:
+            with self._apply_condition:
+                self._active_applies -= 1
+                self._apply_condition.notify_all()
+
+    def server_close(self):
+        with self._apply_condition:
+            self._closing = True
+            super().server_close()
+            self._apply_condition.wait_for(lambda: not self._active_applies)
+
+
 def make_server(home, port):
-    server = HTTPServer(("127.0.0.1", port), Handler)
+    server = ReviewServer(("127.0.0.1", port))
     bound_port = server.server_address[1]
     server.allowed_hosts = {f"127.0.0.1:{bound_port}", f"localhost:{bound_port}"}
     server.token = secrets.token_urlsafe(32)

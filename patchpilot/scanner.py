@@ -104,7 +104,7 @@ def sql_repair(node, names, connections, cursors):
         return None
     value = ast.unparse(param.value)
     if quoted:
-        value = f"format({value})"
+        value = f"'{{}}'.format({value})"
     return Repair(query, "High", "SQL injection",
                   "Formatting data directly into a SQLite query lets data change the SQL. Bind the value as a parameter.",
                   f"{before + '?' + after!r}, ({value},)")

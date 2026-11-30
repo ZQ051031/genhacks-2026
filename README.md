@@ -29,6 +29,8 @@ In `review`, inspect each finding and choose **a** (approve), **r** (reject), **
 
 For a GitHub URL, PatchPilot creates a shallow local checkout and shows where it lives. Approved edits affect that checkout only; nothing is pushed. For a local path, approved edits affect the supplied directory. Each new scan replaces the current review session. State lives in `~/.patchpilot` by default; set `PATCHPILOT_HOME` to override it.
 
+Apply preserves the original and approved result as `before` and `after` in a private directory under `$XDG_STATE_HOME/patchpilot/recovery` (default: `~/.local/state/patchpilot/recovery`). If the source is on another filesystem, set `PATCHPILOT_RECOVERY_DIR` to a private directory on that filesystem, outside the scanned project and any Git worktree. Apply requires hard-link support and refuses an unsuitable recovery location before editing source. It validates the moved original and installs the result only if the source path is still vacant. An editor already writing through an open file handle can finish writing to `before`. If apply reports a conflict, check the source and the reported recovery directory, then rescan. Recovery copies may contain sensitive source; remove them when you no longer need them.
+
 ### Example
 
 ```text
@@ -46,7 +48,7 @@ PatchPilot shows the query, explains how the f-string lets data change the SQL, 
 +++ b/app.py
 @@ -15,1 +15,1 @@
 -    return connection.execute(f"SELECT name FROM users WHERE name = '{name}'").fetchall()
-+    return connection.execute('SELECT name FROM users WHERE name = ?', (format(name),)).fetchall()
++    return connection.execute('SELECT name FROM users WHERE name = ?', ('{}'.format(name),)).fetchall()
 ```
 
 ## Local web app

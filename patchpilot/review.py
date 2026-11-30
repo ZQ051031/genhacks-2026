@@ -32,6 +32,70 @@ def atomic_write(path, data, mode=0o600):
             temporary.unlink(missing_ok=True)
 
 
+def recovery_directory(project, target):
+    override = os.environ.get("PATCHPILOT_RECOVERY_DIR")
+    base = Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local" / "state")
+    directory = Path(override) if override else base / "patchpilot" / "recovery"
+    directory = directory.expanduser().resolve()
+    if directory.is_relative_to(project) or any(
+        os.path.lexists(parent / ".git") for parent in (directory, *directory.parents)
+    ):
+        raise ReviewError("Set PATCHPILOT_RECOVERY_DIR to a private directory outside the project and any Git worktree.")
+    directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+    info = directory.stat()
+    if os.name == "posix" and (info.st_uid != os.getuid() or stat.S_IMODE(info.st_mode) & 0o077):
+        raise ReviewError(f"Recovery directory must be owned by you and private (mode 0700): {directory}")
+    if info.st_dev != target.parent.stat().st_dev:
+        raise ReviewError(
+            "Recovery and source must be on the same filesystem. Set PATCHPILOT_RECOVERY_DIR "
+            f"to a private directory outside the project on that filesystem. Configured recovery: {directory}"
+        )
+    return Path(tempfile.mkdtemp(prefix="apply-", dir=directory))
+
+
+def publish_source(target, expected, updated, project):
+    recovery = recovery_directory(project, target)
+    before, after, staged, probe = (recovery / name for name in ("before", "after", "staged", "probe"))
+    installed = False
+    try:
+        atomic_write(after, updated)
+        atomic_write(staged, updated)
+        os.link(staged, probe)
+        probe.unlink()
+        target.rename(before)
+        mode = before.lstat().st_mode
+        if not stat.S_ISREG(mode) or digest(before.read_bytes()) != expected:
+            raise ReviewError("The file changed while applying the patch; rescan before applying.")
+        staged.chmod(stat.S_IMODE(mode) & 0o777)
+        # Link only into a vacant path. An editor's replacement must never be overwritten.
+        os.link(staged, target)
+        installed = True
+        if digest(target.read_bytes()) != digest(updated):
+            raise ReviewError("The file changed while applying the patch; rescan before applying.")
+    except (OSError, ReviewError) as error:
+        reason = ("The file changed while applying the patch; rescan before applying."
+                  if isinstance(error, FileExistsError) else str(error))
+        where = f" Recovery copies: {recovery}" if os.path.lexists(before) else ""
+        raise ReviewError(f"{reason}{where}") from error
+    finally:
+        detached = os.path.lexists(before)
+        try:
+            if detached and not installed:
+                try:
+                    os.link(before, target, follow_symlinks=False)
+                except FileExistsError:
+                    pass
+                except OSError as error:
+                    raise ReviewError(f"Could not restore {target}. Recovery copies: {recovery}") from error
+        finally:
+            staged.unlink(missing_ok=True)
+            if not detached:
+                probe.unlink(missing_ok=True)
+                after.unlink(missing_ok=True)
+                recovery.rmdir()
+    return recovery
+
+
 def state_home():
     return Path(os.environ.get("PATCHPILOT_HOME", Path.home() / ".patchpilot")).expanduser().resolve()
 
@@ -155,10 +219,9 @@ class Store:
             updated = candidate.encode(encoding)
         except (SyntaxError, UnicodeError):
             raise ReviewError("This patch no longer produces valid Python; rescan before applying.") from None
-        if digest(target.read_bytes()) != snapshot["sha256"]:
-            raise ReviewError("The file changed while applying this patch; rescan before applying.")
-        atomic_write(target, updated, stat.S_IMODE(target.stat().st_mode) & 0o777)
+        recovery = publish_source(target, snapshot["sha256"], updated, root)
         snapshot["sha256"] = digest(updated)
         finding["status"] = "applied"
+        finding["recovery"] = str(recovery)
         self.save(state)
         return target
