@@ -11,7 +11,7 @@ import tokenize
 from dataclasses import dataclass
 from pathlib import Path
 
-from .javascript import SUFFIXES as JAVASCRIPT_SUFFIXES, scan_javascript, tokenize_source
+from .javascript import SUFFIXES as JAVASCRIPT_SUFFIXES, scan_javascript, validate_javascript
 
 SEVERITIES = ("Critical", "High", "Medium", "Low")
 SKIP_DIRS = {"__pycache__", "node_modules", "venv", "vendor", "site-packages"}
@@ -330,7 +330,7 @@ def scan_source(source, path, encoding="utf-8"):
 
 def validate_source(source, path):
     if Path(path).suffix.lower() in JAVASCRIPT_SUFFIXES:
-        tokenize_source(source, path)
+        validate_javascript(source, path)
     else:
         compile(source, path, "exec")
 

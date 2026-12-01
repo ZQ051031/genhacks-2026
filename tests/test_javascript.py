@@ -7,7 +7,7 @@ import pytest
 
 from patchpilot.javascript import scan_javascript, tokenize_source
 from patchpilot.review import ReviewError, Store
-from patchpilot.scanner import scan_tree
+from patchpilot.scanner import scan_tree, validate_source
 
 EXAMPLES = Path(__file__).resolve().parents[1] / "examples"
 PLANTED = {
@@ -159,3 +159,37 @@ def test_malformed_javascript_does_not_abort_mixed_language_scan(tmp_path):
     findings, _, warnings, scanned = scan_tree(tmp_path)
     assert scanned == 1 and [item["path"] for item in findings] == ["demo.py"]
     assert warnings == ["broken.js: skipped (SyntaxError)"]
+
+
+def test_only_bare_eval_calls_are_treated_as_code_execution():
+    source = """formatters[key].eval(req.body.code);
+obj.eval(req.body.code);
+formatters[key]?.eval(req.body.code);
+class C {
+    eval(code = req.body.code) {}
+    *eval(code = req.body.code) {}
+}
+const parser = { eval(code = req.body.code) {} };
+eval(req.body.code);
+"""
+    item, = scan_javascript(source, "example.js")
+    assert item["line"] == 9 and item["category"] == "Unsafe deserialization"
+    assert not list(scan_javascript("class C { eval(code = req.body.code): void {} }", "example.ts"))
+
+
+def test_validation_rejects_invalid_member_syntax_without_node(monkeypatch):
+    monkeypatch.setattr(shutil, "which", lambda _: None)
+    with pytest.raises(SyntaxError, match="Missing property name"):
+        validate_source("formatters[key].(() => {})();", "example.js")
+    validate_source("formatters[key]?.(() => {});", "example.js")
+
+
+@pytest.mark.skipif(not shutil.which("node"), reason="Node.js is not installed")
+def test_node_validation_rejects_balanced_but_invalid_drafts(monkeypatch):
+    import patchpilot.javascript as javascript
+
+    monkeypatch.setattr(javascript.Analysis, "disabled", staticmethod(lambda *_: "const invalid"))
+    assert not list(scan_javascript("eval(req.body.code);", "example.js"))
+    with pytest.raises(SyntaxError, match="JavaScript syntax check failed"):
+        validate_source("const invalid;", "example.js")
+    validate_source("export const valid = 1;", "example.js")

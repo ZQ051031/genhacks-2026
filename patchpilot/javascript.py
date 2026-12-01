@@ -3,7 +3,10 @@
 import bisect
 import io
 import json
+import os
 import re
+import shutil
+import subprocess
 from dataclasses import dataclass
 
 SUFFIXES = {".js", ".jsx", ".mjs", ".cjs", ".ts", ".tsx"}
@@ -142,6 +145,8 @@ class Lexer:
                 match = OPERATORS.match(source, start)
                 self.pos = match.end() if match else start + 1
                 kind = "operator"
+                if tokens and tokens[-1].text == "." and char in BRACKETS:
+                    raise SyntaxError(f"Missing property name at offset {start}")
                 if char in BRACKETS:
                     stack.append(BRACKETS[char])
                 elif char in BRACKETS.values():
@@ -157,6 +162,23 @@ class Lexer:
 
 def tokenize_source(source, path):
     return Lexer(source, "." + path.rsplit(".", 1)[-1].lower() in JSX_SUFFIXES).code()
+
+
+def validate_javascript(source, path):
+    tokenize_source(source, path)
+    suffix = "." + path.rsplit(".", 1)[-1].lower()
+    modes = {".js": ("commonjs", "module"), ".mjs": ("module",), ".cjs": ("commonjs",)}
+    if suffix in modes and (node := shutil.which("node")):
+        env = {key: value for key, value in os.environ.items() if key != "NODE_OPTIONS"}
+        for mode in modes[suffix]:
+            try:
+                result = subprocess.run([node, "--check", f"--input-type={mode}"], input=source.encode("utf-8"),
+                                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=5, env=env)
+            except (OSError, subprocess.TimeoutExpired) as exc:
+                raise SyntaxError("JavaScript syntax check could not complete") from exc
+            if result.returncode == 0:
+                return
+        raise SyntaxError("JavaScript syntax check failed")
 
 
 def paired(tokens):
@@ -369,12 +391,19 @@ class Analysis:
         start = opening - 1
         while start >= 2 and tokens[start - 1].text in {".", "?."} and tokens[start - 2].kind == "identifier":
             start -= 2
-        if start and tokens[start - 1].text == "function":
+        if start and tokens[start - 1].text in {".", "?.", "function"}:
+            return
+        if start >= 2 and [part.text for part in tokens[start - 2:start]] == ["function", "*"]:
+            return
+        closing = self.pairs[opening]
+        following = tokens[closing + 1].text if closing + 1 < len(tokens) else ""
+        if following == "{" or (following == ":" and start and tokens[start - 1].text in {
+            "{", "}", ",", ";", "static", "async", "public", "private", "protected", "override", "*",
+        }):
             return
         receiver = tokens[start].text if start < opening - 1 else ""
         module = self.modules.get(receiver)
         qualified = f"{module}.{method}" if module else self.modules.get(method, method)
-        closing = self.pairs[opening]
         args = chunks(tokens, self.pairs, opening + 1, closing, ",")
         if not args or args[0][0] == args[0][1]:
             return
@@ -509,7 +538,7 @@ def scan_javascript(source, path):
         for item in reversed(group):
             updated = updated[:item.start - offset] + item.replacement + updated[item.end - offset:]
         try:
-            tokenize_source(source[:offset] + updated + source[positions[end]:], path)
+            validate_javascript(source[:offset] + updated + source[positions[end]:], path)
         except (SyntaxError, RecursionError):
             continue
         replacement = list(io.StringIO(updated, newline=""))
