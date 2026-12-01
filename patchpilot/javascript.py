@@ -322,10 +322,10 @@ class Analysis:
     def binding_scope(self, name):
         return next((i for i in reversed(range(len(self.scopes))) if name in self.scopes[i]), len(self.scopes))
 
-    def query_text(self, start, end):
+    def query_fields(self, start, end):
         tokens = self.tokens
         if tokens[start].text != "{" or self.pairs.get(start) != end - 1:
-            return start, end
+            return None
         fields = {}
         for a, b in chunks(tokens, self.pairs, start + 1, end - 1, ","):
             if tokens[a].text in {"...", "["}:
@@ -339,7 +339,7 @@ class Analysis:
                     fields[key] = (a + 2, b)
                 else:
                     fields[key] = None
-        return fields.get("text", fields.get("sql"))
+        return {key: span for key, span in fields.items() if span and self.tainted_query(*span)}
 
     def tainted_query(self, start, end):
         if start + 1 == end and self.tokens[start].kind == "identifier":
@@ -350,8 +350,9 @@ class Analysis:
         return self.tainted(self.tokens[start:end])
 
     def binding(self, start, end):
-        query = self.query_text(start, end) if start < end else None
-        return self.tainted(self.tokens[start:end]), query is not None and self.tainted_query(*query)
+        fields = self.query_fields(start, end) if start < end else None
+        query = frozenset(fields) if fields is not None else start < end and self.tainted_query(start, end)
+        return self.tainted(self.tokens[start:end]), query
 
     def expression_end(self, start):
         index = start
@@ -433,8 +434,8 @@ class Analysis:
                     return prefix, self.text(*value), tail
         return None
 
-    def sql(self, receiver, start, end, config=False):
-        parts = self.sql_value(start, end) if not config else None
+    def sql(self, receiver, start, end):
+        parts = self.sql_value(start, end)
         if parts:
             prefix, value, tail = parts
             quoted = prefix.endswith("'") and tail.startswith("'")
@@ -445,9 +446,28 @@ class Analysis:
                 return self.edit(start, end, f"{json.dumps(prefix + '$1' + tail)}, [{param}]",
                                  "High", "SQL injection",
                                  "Request data is inserted into SQL. Bind it as a PostgreSQL parameter instead.")
-        return self.edit(start, end, self.disabled("Bind request data with the database driver's parameters"),
+        return self.block_sql(start, end, self.blocked_query())
+
+    def blocked_query(self):
+        return self.disabled("Bind request data with the database driver's parameters")
+
+    def block_sql(self, start, end, replacement):
+        return self.edit(start, end, replacement,
                          "High", "SQL injection",
                          "Request data reaches SQL text. Block the query until its database-specific parameter binding is implemented.")
+
+    def sql_config(self, fields):
+        ordered = sorted(fields.items(), key=lambda item: item[1])
+        start, end = ordered[0][1][0], ordered[-1][1][1]
+        tokens = self.tokens
+        offset = tokens[start].start
+        replacement = self.text(start, end)
+        for key, (a, b) in reversed(ordered):
+            blocked = self.blocked_query()
+            if b == a + 1 and tokens[a - 1].text in {"{", ","}:
+                blocked = f"{key}: {blocked}"
+            replacement = replacement[:tokens[a].start - offset] + blocked + replacement[tokens[b - 1].end - offset:]
+        return self.block_sql(start, end, replacement)
 
     def call(self, opening):
         tokens = self.tokens
@@ -477,15 +497,15 @@ class Analysis:
         if method in {"query", "execute"} and len(args) == 1 and (
             receiver in self.postgres or receiver in {"db", "pool", "client", "connection"}
         ):
-            query = self.query_text(a, b)
-            if query is not None and self.tainted_query(*query):
-                start_text, end_text = query
-                config = tokens[a].text == "{"
-                shorthand = config and start_text + 1 == end_text and tokens[start_text - 1].text in {"{", ","}
-                if shorthand:
-                    yield self.sql(receiver, a, b, config=True)
+            fields = self.query_fields(a, b)
+            if fields:
+                yield self.sql_config(fields)
+            elif fields is None and (query := self.tainted_query(a, b)):
+                if isinstance(query, frozenset):
+                    overrides = ", ".join(f"{key}: {self.blocked_query()}" for key in sorted(query))
+                    yield self.block_sql(a, b, f"{{...{argument}, {overrides}}}")
                 else:
-                    yield self.sql(receiver, start_text, end_text, config=config)
+                    yield self.sql(receiver, a, b)
         dynamic_function = method == "Function" and not receiver and self.tainted(tokens[slice(*args[-1])])
         dynamic_parser = (method == "eval" and not receiver) or qualified in {
             "vm.runInContext", "vm.runInNewContext", "vm.runInThisContext",

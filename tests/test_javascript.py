@@ -327,18 +327,31 @@ connection.query({sql});
     assert "sql: (() =>" in findings[0]["patch"] and "values: [42]" in findings[0]["patch"]
 
 
-def test_postgres_text_takes_precedence_over_sql_regardless_of_order():
+def test_mixed_query_options_patch_only_tainted_fields_regardless_of_order():
     source = """db.query({text: 'SELECT 1', sql: req.body.query});
 db.query({sql: req.body.query, "text": 'SELECT 1'});
-const safe = {'text': 'SELECT 1', sql: req.body.query};
-db.query(safe);
+const mysql = {'text': 'SELECT 1', sql: req.body.query};
+db.query(mysql);
 db.query({text: req.body.query, sql: 'SELECT 1'});
 const unsafe = {sql: 'SELECT 1', 'text': req.body.query};
 db.query(unsafe);
+db.query({text: req.body.first, values: [42], sql: req.body.second});
+const both = {sql: req.body.first, text: req.body.second};
+db.query(both);
+db.query({text: 'SELECT $1', sql: 'SELECT ?', values: [req.body.query]});
 """
     findings = list(scan_javascript(source, "config.js"))
-    assert [(item["line"], item["category"]) for item in findings] == [(5, "SQL injection"), (7, "SQL injection")]
-    assert "text: (() =>" in findings[0]["patch"] and "sql: 'SELECT 1'" in findings[0]["patch"]
+    assert [item["line"] for item in findings] == [1, 2, 4, 5, 7, 8, 10]
+    assert all(item["category"] == "SQL injection" and item["patch"] for item in findings)
+    replacements = ["".join(item["replacement"]) for item in findings]
+    assert "text: 'SELECT 1', sql: (() =>" in replacements[0]
+    assert 'sql: (() =>' in replacements[1] and '"text": \'SELECT 1\'' in replacements[1]
+    assert "{...mysql, sql: (() =>" in replacements[2] and "text:" not in replacements[2]
+    assert "text: (() =>" in replacements[3] and "sql: 'SELECT 1'" in replacements[3]
+    assert "{...unsafe, text: (() =>" in replacements[4] and "sql:" not in replacements[4]
+    assert "text: (() =>" in replacements[5] and "values: [42], sql: (() =>" in replacements[5]
+    assert "req.body" not in replacements[5]
+    assert "{...both, sql: (() =>" in replacements[6] and "text: (() =>" in replacements[6]
 
 
 def test_many_drafts_do_not_retokenize_whole_file_per_finding(monkeypatch):
