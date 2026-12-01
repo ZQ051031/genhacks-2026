@@ -16,6 +16,7 @@ NUMBER = re.compile(r"(?:0[xX][a-fA-F0-9_]+|0[bB][01_]+|0[oO][0-7_]+|(?:\d[\d_]*
 OPERATORS = re.compile(r"\?\.|\?\?=?|=>|={2,3}|!={1,2}|\*\*=?|&&=?|\|\|=?|[+-]{2}|[+*/%<>-]=|\.\.\.")
 BRACKETS = {"(": ")", "[": "]", "{": "}"}
 EXPRESSION_PREFIX = {"(", "[", "{", ",", ";", "=", ":", "=>", "!", "?", "??", "||", "&&", "return", "throw", "case"}
+CONDITIONAL_HEADS = {"if", "while", "for"}
 CONTINUATION = {".", "?.", "+", "-", "*", "/", "?", ":", "=", "=>", "&&", "||", "??", ",", "as"}
 JSX_START = re.compile(r"<(?:[A-Za-z][\w.:-]*(?=[\s/>])|>)")
 LINE_BREAK = re.compile(r"[\r\n]")
@@ -105,10 +106,11 @@ class Lexer:
     def code(self, until=None):
         tokens, stack = [], []
         source = self.source
+        after_condition = False
         while self.pos < len(source):
             start = self.pos
             char = source[start]
-            prefix = not tokens or tokens[-1].text in EXPRESSION_PREFIX
+            prefix = after_condition or not tokens or tokens[-1].text in EXPRESSION_PREFIX
             fields = ()
             if char.isspace() or char == "\ufeff":
                 self.pos += 1
@@ -123,6 +125,7 @@ class Lexer:
                     raise SyntaxError("Unterminated block comment")
                 self.pos = end + 2
                 continue
+            after_condition = False
             if char in "'\"":
                 self.quoted(char)
                 kind = "string"
@@ -148,12 +151,18 @@ class Lexer:
                 if tokens and tokens[-1].text == "." and char in BRACKETS:
                     raise SyntaxError(f"Missing property name at offset {start}")
                 if char in BRACKETS:
-                    stack.append(BRACKETS[char])
+                    head = len(tokens) - 1
+                    if head > 0 and tokens[head].text == "await" and tokens[head - 1].text == "for":
+                        head -= 1
+                    condition = (char == "(" and head >= 0 and tokens[head].text in CONDITIONAL_HEADS
+                                 and (head == 0 or tokens[head - 1].text not in {".", "?."}))
+                    stack.append((BRACKETS[char], condition))
                 elif char in BRACKETS.values():
                     if not stack and char == until:
                         return tokens
-                    if not stack or stack.pop() != char:
+                    if not stack or stack[-1][0] != char:
                         raise SyntaxError(f"Unmatched delimiter at offset {start}")
+                    _, after_condition = stack.pop()
             tokens.append(Token(source[start:self.pos], start, self.pos, kind, fields))
         if stack or until:
             raise SyntaxError("Unclosed delimiter")

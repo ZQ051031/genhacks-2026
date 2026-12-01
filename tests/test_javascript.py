@@ -224,3 +224,21 @@ def test_many_drafts_do_not_retokenize_whole_file_per_finding(monkeypatch):
     assert len(list(scan_javascript(source, "ratios.js"))) == 100
     assert sum(length >= len(source) for length in lengths) == 2
     assert sum(lengths) < 10 * len(source)
+
+
+def test_regex_after_control_condition_is_not_division(tmp_path):
+    source = """if (isValid(value)) /* comment */ /[}]/.test(value);
+while (next()) /[}]/.test(value);
+for (const value of values) /[}]/.test(value);
+async function check() { for await (const value of values) /[}]/.test(value); }
+const ratio = obj.if(value) / 0;
+const other = (value) / 2;
+"""
+    path = tmp_path / "condition.js"
+    path.write_text(source)
+    tokens = tokenize_source(source, path.name)
+    assert [token.text for token in tokens if token.kind == "regex"] == ["/[}]/"] * 4
+    findings, _, warnings, scanned = scan_tree(tmp_path)
+    assert scanned == 1 and not warnings
+    item, = findings
+    assert item["line"] == 5 and item["category"] == "Division by zero"
