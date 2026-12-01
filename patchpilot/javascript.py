@@ -563,20 +563,45 @@ def scan_javascript(source, path):
         else:
             credentials.append([repair])
     redacted = {line for group in credentials for item in group for line in range(*line_range(item))}
+    drafts = []
     for group in credentials + groups:
         first, last = group[0], group[-1]
         start, end = line_range(first)[0], line_range(last)[1]
         secret = first.category == "Hardcoded credential"
         if not secret and any(line in redacted for line in range(start, end)):
             continue
+        try:
+            for item in group:
+                tokenize_source(item.replacement, path)
+        except (SyntaxError, RecursionError):
+            continue
+        drafts.append((start, end, group))
+
+    accepted = []
+    candidate = []
+    cursor = 0
+    for start, end, group in sorted(drafts, key=lambda draft: (draft[2][0].start, -draft[2][-1].end)):
+        if group[0].start < cursor:
+            continue
+        for item in group:
+            candidate.extend((source[cursor:item.start], item.replacement))
+            cursor = item.end
+        accepted.append((start, end, group))
+    if not accepted:
+        return
+    candidate.append(source[cursor:])
+    try:
+        validate_javascript("".join(candidate), path)
+    except (SyntaxError, RecursionError):
+        return
+
+    for start, end, group in accepted:
+        first = group[0]
+        secret = first.category == "Hardcoded credential"
         offset = positions[start]
         updated = source[offset:positions[end]]
         for item in reversed(group):
             updated = updated[:item.start - offset] + item.replacement + updated[item.end - offset:]
-        try:
-            validate_javascript(source[:offset] + updated + source[positions[end]:], path)
-        except (SyntaxError, RecursionError):
-            continue
         replacement = list(io.StringIO(updated, newline=""))
         display = lines[start:end]
         if secret:

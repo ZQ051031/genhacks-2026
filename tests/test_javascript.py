@@ -207,3 +207,20 @@ db.query({text});
     assert [item["line"] for item in findings] == [4, 6]
     assert all(item["category"] == "SQL injection" for item in findings)
     assert 'values: [42], "text": (() =>' in findings[0]["patch"]
+
+
+def test_many_drafts_do_not_retokenize_whole_file_per_finding(monkeypatch):
+    import patchpilot.javascript as javascript
+
+    original = javascript.tokenize_source
+    lengths = []
+
+    def track(source, path):
+        lengths.append(len(source))
+        return original(source, path)
+
+    monkeypatch.setattr(javascript, "tokenize_source", track)
+    source = "".join(f"const ratio{i} = 1 / 0;\n" for i in range(100))
+    assert len(list(scan_javascript(source, "ratios.js"))) == 100
+    assert sum(length >= len(source) for length in lengths) == 2
+    assert sum(lengths) < 10 * len(source)
