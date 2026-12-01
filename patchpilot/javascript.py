@@ -15,10 +15,11 @@ IDENTIFIER = re.compile(r"[$\w][\w$]*", re.UNICODE)
 NUMBER = re.compile(r"(?:0[xX][a-fA-F0-9_]+|0[bB][01_]+|0[oO][0-7_]+|(?:\d[\d_]*(?:\.[\d_]*)?|\.\d[\d_]*)(?:[eE][+-]?[\d_]+)?)(?:n)?")
 ASSIGNMENTS = set("= += -= *= /= %= **= <<= >>= >>>= &= ^= |= &&= ||= ??=".split())
 LOGICAL = {"&&", "||", "??"}
-MULTI_OPERATORS = (ASSIGNMENTS - {"="}) | LOGICAL | set("?. => == === != !== ** ++ -- <= >= ...".split())
+SHIFTS = {"<<", ">>", ">>>"}
+MULTI_OPERATORS = (ASSIGNMENTS - {"="}) | LOGICAL | SHIFTS | set("?. => == === != !== ** ++ -- <= >= ...".split())
 OPERATORS = re.compile("|".join(re.escape(op) for op in sorted(MULTI_OPERATORS, key=lambda op: (-len(op), op))))
 BRACKETS = {"(": ")", "[": "]", "{": "}"}
-EXPRESSION_OPERATORS = ASSIGNMENTS | LOGICAL | set(
+EXPRESSION_OPERATORS = ASSIGNMENTS | LOGICAL | SHIFTS | set(
     "( [ { , ; : => ! ? + - * / % ** ~ & | ^ == === != !== < > <= >= ...".split()
 )
 EXPRESSION_KEYWORDS = {"return", "throw", "case", "typeof", "void", "delete", "in", "instanceof"}
@@ -156,6 +157,9 @@ class Lexer:
             elif char == "/" and regex_prefix:
                 self.quoted(char, regexp=True)
                 kind = "regex"
+            elif match := OPERATORS.match(source, start):
+                self.pos = match.end()
+                kind = "operator"
             elif (char == "<" and self.jsx and prefix
                   and JSX_START.match(source, start)):
                 self.jsx_element()
@@ -167,8 +171,7 @@ class Lexer:
                 self.pos = match.end()
                 kind = "identifier"
             else:
-                match = OPERATORS.match(source, start)
-                self.pos = match.end() if match else start + 1
+                self.pos += 1
                 kind = "operator"
                 if tokens and tokens[-1].text == "." and char in BRACKETS:
                     raise SyntaxError(f"Missing property name at offset {start}")

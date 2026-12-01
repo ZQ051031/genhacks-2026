@@ -253,6 +253,31 @@ def test_assignment_and_logical_operators_allow_regex_and_jsx():
     assert [token.text for token in tokens if token.kind == "operator"] == ["/=", ";", "=", "/", ";"]
 
 
+def test_shift_operators_and_adjacent_type_angles_do_not_start_jsx(tmp_path):
+    source = """type Callback = Box<<T>() => T>;
+type Nested = Box<Box<Box<number>>>;
+let flags = 1<<bits;
+flags <<= 1;
+const right = flags>>2;
+const unsigned = flags>>>2;
+const regex = flags<< /<tag>/;
+const view = flags ? <View /> : null;
+const ratio = 9 / 0;
+"""
+    path = tmp_path / "app.tsx"
+    path.write_text(source)
+    tokens = tokenize_source(source, path.name)
+    assert [token.text for token in tokens if token.text in {"<<", "<<=", ">>", ">>>"}] == [
+        "<<", ">>>", "<<", "<<=", ">>", ">>>", "<<",
+    ]
+    assert [token.text for token in tokens if token.kind == "regex"] == ["/<tag>/"]
+    assert [token.text for token in tokens if token.kind == "jsx"] == ["<View />"]
+    findings, _, warnings, scanned = scan_tree(tmp_path)
+    assert scanned == 1 and not warnings
+    item, = findings
+    assert item["category"] == "Division by zero" and item["line"] == 9 and item["patch"]
+
+
 def test_lexer_failure_warning_reaches_cli_web_and_reports(tmp_path, monkeypatch, capsys):
     monkeypatch.setenv("PATCHPILOT_HOME", str(tmp_path / "state"))
     project = tmp_path / "project"
