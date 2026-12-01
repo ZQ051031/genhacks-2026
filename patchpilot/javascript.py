@@ -274,7 +274,8 @@ class Analysis:
                 return True
             if token.kind != "identifier":
                 continue
-            if any(scope.get(token.text) for scope in self.scopes[self.binding_scope(token.text):]):
+            scope = self.binding_scope(token.text)
+            if scope < len(self.scopes) and self.scopes[scope][token.text][0]:
                 return True
             following = [part.text for part in tokens[index + 1:index + 3]]
             if len(following) == 2 and following[0] in {".", "?."}:
@@ -288,6 +289,35 @@ class Analysis:
 
     def binding_scope(self, name):
         return next((i for i in reversed(range(len(self.scopes))) if name in self.scopes[i]), len(self.scopes))
+
+    def query_text(self, start, end):
+        tokens = self.tokens
+        if tokens[start].text != "{" or self.pairs.get(start) != end - 1:
+            return start, end
+        text = None
+        for a, b in chunks(tokens, self.pairs, start + 1, end - 1, ","):
+            if tokens[a].text in {"...", "["}:
+                text = None
+            elif tokens[a].text == "text" or simple_string(tokens[a]) == "text":
+                if b == a + 1:
+                    text = (a, b)
+                elif tokens[a + 1].text == ":" and a + 2 < b:
+                    text = (a + 2, b)
+                else:
+                    text = None
+        return text
+
+    def tainted_query(self, start, end):
+        if start + 1 == end and self.tokens[start].kind == "identifier":
+            name = self.tokens[start].text
+            scope = self.binding_scope(name)
+            if scope < len(self.scopes):
+                return self.scopes[scope][name][1]
+        return self.tainted(self.tokens[start:end])
+
+    def binding(self, start, end):
+        query = self.query_text(start, end) if start < end else None
+        return self.tainted(self.tokens[start:end]), query is not None and self.tainted_query(*query)
 
     def expression_end(self, start):
         index = start
@@ -320,13 +350,13 @@ class Analysis:
                 while value < len(tokens) and tokens[value].text not in {"=", ";"}:
                     value = self.pairs.get(value, value) + 1
             if value == len(tokens) or tokens[value].text != "=":
-                self.scopes[-1][name] = False
+                self.scopes[-1][name] = (False, False)
                 return
             start = value + 1
             end = self.expression_end(start)
             if start >= end:
                 return
-            self.scopes[-1][name] = self.tainted(tokens[start:end])
+            self.scopes[-1][name] = self.binding(start, end)
             if tokens[start].text == "new" and start + 1 < end:
                 imported = self.modules.get(tokens[start + 1].text)
                 if imported in {"pg.Pool", "pg.Client"} or (imported == "pg" and
@@ -369,8 +399,8 @@ class Analysis:
                     return prefix, self.text(*value), tail
         return None
 
-    def sql(self, receiver, start, end):
-        parts = self.sql_value(start, end)
+    def sql(self, receiver, start, end, config=False):
+        parts = self.sql_value(start, end) if not config else None
         if parts:
             prefix, value, tail = parts
             quoted = prefix.endswith("'") and tail.startswith("'")
@@ -410,10 +440,16 @@ class Analysis:
         a, b = args[0]
         argument = self.text(a, b)
         tainted = self.tainted(tokens[a:b])
-        if tainted and method in {"query", "execute"} and len(args) == 1 and (
+        if method in {"query", "execute"} and len(args) == 1 and (
             receiver in self.postgres or receiver in {"db", "pool", "client", "connection"}
         ):
-            yield self.sql(receiver, a, b)
+            query = self.query_text(a, b)
+            if query is not None and self.tainted_query(*query):
+                start_text, end_text = query
+                if start_text + 1 == end_text and tokens[start_text].text == "text" and tokens[a].text == "{":
+                    yield self.sql(receiver, a, b, config=True)
+                else:
+                    yield self.sql(receiver, start_text, end_text, config=tokens[a].text == "{")
         dynamic_function = method == "Function" and not receiver and self.tainted(tokens[slice(*args[-1])])
         dynamic_parser = (method == "eval" and not receiver) or qualified in {
             "vm.runInContext", "vm.runInNewContext", "vm.runInThisContext",
@@ -487,7 +523,7 @@ class Analysis:
                     start = index + 2
                     end = self.expression_end(start)
                     scope = min(self.binding_scope(token.text), len(self.scopes) - 1)
-                    self.scopes[scope][token.text] = self.tainted(tokens[start:end])
+                    self.scopes[scope][token.text] = self.binding(start, end)
                     yield from self.credential_repairs(token.text, start, end)
             elif token.text == "(" and index and tokens[index - 1].kind == "identifier":
                 yield from self.call(index)

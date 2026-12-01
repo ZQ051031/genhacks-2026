@@ -193,3 +193,17 @@ def test_node_validation_rejects_balanced_but_invalid_drafts(monkeypatch):
     with pytest.raises(SyntaxError, match="JavaScript syntax check failed"):
         validate_source("const invalid;", "example.js")
     validate_source("export const valid = 1;", "example.js")
+
+
+def test_postgres_config_taints_only_query_text():
+    source = """db.query({text: 'SELECT $1', values: [req.body.name]});
+const config = {values: [req.body.name], 'text': 'SELECT $1'};
+db.query(config);
+db.query({values: [42], "text": `SELECT ${req.body.name}`});
+const text = `SELECT ${req.body.name}`;
+db.query({text});
+"""
+    findings = list(scan_javascript(source, "config.js"))
+    assert [item["line"] for item in findings] == [4, 6]
+    assert all(item["category"] == "SQL injection" for item in findings)
+    assert 'values: [42], "text": (() =>' in findings[0]["patch"]
