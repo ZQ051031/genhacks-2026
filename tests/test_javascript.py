@@ -240,6 +240,19 @@ const ratio = 9 / 0;
     assert item["category"] == "Division by zero" and item["line"] == 8 and item["patch"]
 
 
+def test_assignment_and_logical_operators_allow_regex_and_jsx():
+    operators = "= += -= *= /= %= **= <<= >>= >>>= &= ^= |= &&= ||= ??= && || ??".split()
+    for operator in operators:
+        tokens = tokenize_source(f"value {operator} /<tag>/; value {operator} <Tag />;", "app.jsx")
+        assert [(token.text, token.kind) for token in tokens if token.kind in {"regex", "jsx"}] == [
+            ("/<tag>/", "regex"), ("<Tag />", "jsx"),
+        ], operator
+        assert [token.text for token in tokens if token.kind == "operator"] == [operator, ";", operator, ";"]
+    tokens = tokenize_source("value /= /=[<]/; const ratio = value / 2;", "app.js")
+    assert [token.text for token in tokens if token.kind == "regex"] == ["/=[<]/"]
+    assert [token.text for token in tokens if token.kind == "operator"] == ["/=", ";", "=", "/", ";"]
+
+
 def test_lexer_failure_warning_reaches_cli_web_and_reports(tmp_path, monkeypatch, capsys):
     monkeypatch.setenv("PATCHPILOT_HOME", str(tmp_path / "state"))
     project = tmp_path / "project"

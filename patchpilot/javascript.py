@@ -13,16 +13,18 @@ SUFFIXES = {".js", ".jsx", ".mjs", ".cjs", ".ts", ".tsx"}
 JSX_SUFFIXES = SUFFIXES - {".ts"}
 IDENTIFIER = re.compile(r"[$\w][\w$]*", re.UNICODE)
 NUMBER = re.compile(r"(?:0[xX][a-fA-F0-9_]+|0[bB][01_]+|0[oO][0-7_]+|(?:\d[\d_]*(?:\.[\d_]*)?|\.\d[\d_]*)(?:[eE][+-]?[\d_]+)?)(?:n)?")
-OPERATORS = re.compile(r"\?\.|\?\?=?|=>|={2,3}|!={1,2}|\*\*=?|&&=?|\|\|=?|[+-]{2}|[+*/%<>-]=|\.\.\.")
+ASSIGNMENTS = set("= += -= *= /= %= **= <<= >>= >>>= &= ^= |= &&= ||= ??=".split())
+LOGICAL = {"&&", "||", "??"}
+MULTI_OPERATORS = (ASSIGNMENTS - {"="}) | LOGICAL | set("?. => == === != !== ** ++ -- <= >= ...".split())
+OPERATORS = re.compile("|".join(re.escape(op) for op in sorted(MULTI_OPERATORS, key=lambda op: (-len(op), op))))
 BRACKETS = {"(": ")", "[": "]", "{": "}"}
-EXPRESSION_PREFIX = {"(", "[", "{", ",", ";", "=", ":", "=>", "!", "?", "??", "||", "&&", "return", "throw", "case"}
+EXPRESSION_OPERATORS = ASSIGNMENTS | LOGICAL | set(
+    "( [ { , ; : => ! ? + - * / % ** ~ & | ^ == === != !== < > <= >= ...".split()
+)
+EXPRESSION_KEYWORDS = {"return", "throw", "case", "typeof", "void", "delete", "in", "instanceof"}
 CONDITIONAL_HEADS = {"if", "while", "for"}
 CONTINUATION = {".", "?.", "+", "-", "*", "/", "?", ":", "=", "=>", "&&", "||", "??", ",", "as"}
 JSX_START = re.compile(r"<(?:[A-Za-z][\w.:-]*(?=[\s/>])|>)")
-JSX_OPERATORS = (EXPRESSION_PREFIX - {"return", "throw", "case"}) | set(
-    "+ - * / % ** ~ & | ^ == === != !== < > <= >= += -= *= /= %= **= &&= ||= ??= ...".split()
-)
-JSX_KEYWORDS = {"return", "throw", "case", "typeof", "void", "delete", "in", "instanceof"}
 LINE_BREAK = re.compile(r"[\r\n]")
 SECRET = re.compile(r"(?:^|_)(?:api_key|access_key|password|passwd|secret|token|credential)s?(?:_|$)", re.I)
 SELECT_VALUE = re.compile(r"SELECT [\w.*, ]+ FROM \w+ WHERE \w+\s*=\s*", re.I)
@@ -38,15 +40,15 @@ class Token:
     fields: tuple = ()
 
 
-def jsx_prefix(tokens):
+def expression_prefix(tokens):
     if not tokens:
         return True
     last = tokens[-1]
     if last.kind == "operator":
-        return last.text in JSX_OPERATORS
+        return last.text in EXPRESSION_OPERATORS
     if last.kind != "identifier" or (len(tokens) > 1 and tokens[-2].text in {".", "?."}):
         return False
-    return last.text in JSX_KEYWORDS or (
+    return last.text in EXPRESSION_KEYWORDS or (
         last.text == "default" and len(tokens) > 1 and tokens[-2].text == "export"
     )
 
@@ -128,7 +130,6 @@ class Lexer:
         while self.pos < len(source):
             start = self.pos
             char = source[start]
-            prefix = after_condition or not tokens or tokens[-1].text in EXPRESSION_PREFIX
             fields = ()
             if char.isspace() or char == "\ufeff":
                 self.pos += 1
@@ -143,6 +144,8 @@ class Lexer:
                     raise SyntaxError("Unterminated block comment")
                 self.pos = end + 2
                 continue
+            prefix = expression_prefix(tokens)
+            regex_prefix = after_condition or prefix
             after_condition = False
             if char in "'\"":
                 self.quoted(char)
@@ -150,10 +153,10 @@ class Lexer:
             elif char == "`":
                 fields = self.template()
                 kind = "template"
-            elif char == "/" and prefix and not source.startswith("/=", start):
+            elif char == "/" and regex_prefix:
                 self.quoted(char, regexp=True)
                 kind = "regex"
-            elif (char == "<" and self.jsx and jsx_prefix(tokens)
+            elif (char == "<" and self.jsx and prefix
                   and JSX_START.match(source, start)):
                 self.jsx_element()
                 kind = "jsx"
