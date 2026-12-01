@@ -1,8 +1,8 @@
 # PatchPilot
 
-**Local, approval-first Python code review.** PatchPilot inspects code, explains the evidence behind each finding, and drafts a unified diff. You decide which patches, if any, to apply. Nothing in a scanned project is imported or executed.
+**Local, approval-first code review for Python, JavaScript, and TypeScript.** PatchPilot inspects code, explains the evidence behind each finding, and drafts a unified diff. You decide which patches, if any, to apply. Nothing in a scanned project is imported or executed.
 
-Built as a solo project for **GenHacks 2026** in the **AI, Agentic Systems, Cybersecurity, and Dev Tools** track. The review agent is deterministic: it parses Python ASTs, matches narrowly scoped patterns, validates candidate patches, and waits for human approval. No model API, API keys, or paid services are required.
+Built as a solo project for **GenHacks 2026** in the **AI, Agentic Systems, Cybersecurity, and Dev Tools** track. The review agent is deterministic: it parses Python ASTs, tokenizes JavaScript and TypeScript, validates candidate patches, and waits for human approval. No model API, API keys, or paid services are required.
 
 ## Setup
 
@@ -25,7 +25,7 @@ python -m patchpilot report       # refresh exported reports after review or app
 
 Scan accepts a directory or an HTTPS URL of the form `https://github.com/OWNER/REPO`. The scan makes no edits to source files. It writes `patchpilot-report.md` and `patchpilot-report.json` to your current directory; use `--reports DIR` to choose another location. Prefer an output directory outside the code under review.
 
-In `review`, inspect each finding and choose **a** (approve), **r** (reject), **s** (skip), or **q** (quit). Approval is recorded separately from applying. With no ID, `apply` applies all approved, non-conflicting edits. Rejected and pending patches cannot be applied. After an unrelated edit or an overlapping patch, rescan and review again. For a working local project, read the proposed change and run its tests before committing.
+In `review`, inspect each finding and choose **a** (approve), **r** (reject), **s** (skip), or **q** (quit). Approval is recorded separately from applying. With no ID, `apply` applies all approved, non-conflicting edits. Rejected and pending patches cannot be applied. PatchPilot checks the file fingerprint at both approval and apply; after an external edit or an overlapping patch, rescan and review again. For a working local project, read the proposed change and run its tests before committing.
 
 For a GitHub URL, PatchPilot creates a shallow local checkout and shows where it lives. Approved edits affect that checkout only; nothing is pushed. For a local path, approved edits affect the supplied directory. Each new scan replaces the current review session. State lives in `~/.patchpilot` by default; set `PATCHPILOT_HOME` to override it.
 
@@ -51,6 +51,14 @@ PatchPilot shows the query, explains how the f-string lets data change the SQL, 
 +    return connection.execute('SELECT name FROM users WHERE name = ?', ('{}'.format(name),)).fetchall()
 ```
 
+To scan the JavaScript fixture:
+
+```sh
+python -m patchpilot scan examples/vulnerable-js-app
+```
+
+The scan reports 10 findings (5 High, 5 Medium). For example, the PostgreSQL draft replaces the interpolated SQL with a query containing a `$1` placeholder and sends the name separately in the parameter array.
+
 ## Local web app
 
 ```sh
@@ -63,7 +71,11 @@ To try applying a patch in either interface without editing the checked-in fixtu
 
 ## Coverage and limits
 
-Rules detect a subset of SQLite f-string queries, hardcoded credential assignments, pickle/eval/exec uses, shell-enabled subprocess calls, weak hashes, predictable choices, unconfined file paths, raw HTML text interpolation, empty authentication guards, and definite coding mistakes such as literal zero divisors and some undefined returns. Python is supported; JavaScript is not scanned. PatchPilot does not perform cross-file analysis or prove exploitability. It can miss issues and report false positives. Some patches deliberately fail closed pending an application-specific fix; review the explanations before approving. Paths checked by the path rule assume a trusted upload root and do not defend against concurrent local symlink swaps.
+Python rules detect a subset of SQLite f-string queries, hardcoded credentials, pickle/eval/exec, shell-enabled subprocess calls, weak hashes, predictable choices, unconfined file paths, raw HTML interpolation, empty authentication guards, and bugs such as literal zero divisors and some undefined returns.
+
+JavaScript and TypeScript rules follow common request or browser inputs and local aliases to SQL, code-executing parsers, shell commands, filesystem reads, HTML sinks, and uncaught JSON parsing. They also check hardcoded credentials, weak hashes, predictable credential randomness, and literal zero divisors. The scanner reads `.js`, `.jsx`, `.mjs`, `.cjs`, `.ts`, and `.tsx`, skipping generated JavaScript in `dist` and `build`, minified `.min.js` files, and `node_modules`.
+
+PatchPilot is not a complete JS parser or TS typechecker. It checks draft structure with its tokenizer and, if Node.js is installed, uses `node --check` for `.js`, `.mjs`, and `.cjs` source without JSX. Findings remain visible with a warning when a draft cannot be validated. It skips JSX markup content and does not perform cross-file analysis or prove exploitability. Some findings are false positives, and some drafts deliberately fail closed pending an application-specific fix. Path drafts assume a trusted upload root and do not defend against concurrent symlink swaps.
 
 Recognized credential literals are redacted in evidence and removal lines. The displayed credential diff is therefore a review preview; PatchPilot applies the edit against the fingerprinted original. Treat reports as potentially sensitive: redaction is not a comprehensive secret scanner. Non-credential diffs use zero context; use PatchPilot to apply them, or `git apply --unidiff-zero` if applying by hand to the original unmodified source.
 
@@ -78,12 +90,14 @@ python -m pytest
 ```text
 patchpilot/
   __main__.py       CLI and interactive review
-  scanner.py        AST rules and candidate diffs
+  scanner.py        Python AST rules, file discovery, and candidate diffs
+  javascript.py     JavaScript/TypeScript tokenizer and rules
   review.py         Workspaces, review decisions, guarded writes
   reports.py        Markdown and JSON exports
   web.py            Local review interface
 examples/
-  vulnerable-app/  Static fixture (never execute as an app)
+  vulnerable-app/     Python static fixture
+  vulnerable-js-app/ JavaScript static fixture
 tests/             Scanner, review, report, CLI and web checks
 DEMO_SCRIPT.md     Timed video walkthrough
 ```

@@ -35,7 +35,7 @@ def page(state, token, access_path, error=""):
         '<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">',
         f'<title>PatchPilot · Review workspace</title><link rel="icon" href="data:,"><style>{STYLE}</style><main>',
         '<header><span class="eyebrow">GENHACKS 2026 · LOCAL CODE REVIEW</span><h1>PatchPilot</h1>',
-        '<p class="muted">Scan Python, inspect the evidence, and decide exactly what changes.</p></header>',
+        '<p class="muted">Scan Python, JavaScript, or TypeScript. Inspect the evidence and decide exactly what changes.</p></header>',
         f'<section class="panel"><form method="post" action="{access_path}/scan">',
         token_field,
         '<label for="source">Repository URL or local folder</label><div class="row">',
@@ -64,8 +64,13 @@ def page(state, token, access_path, error=""):
                 f'<span class="badge">{escape(status)}</span></div><h2>{identifier} · {escape(item["category"])}</h2>',
                 f'<p><code>{escape(item["path"])}:{item["line"]}</code></p>',
                 f'<pre>{escape(item["snippet"])}</pre><p>{escape(item["why"])}</p>',
-                "<h3>Proposed unified diff</h3>",
             ])
+            if not item["patch"]:
+                parts.append(f'<p><strong>No patch draft:</strong> {escape(item["draft_note"])}</p></article>')
+                continue
+            parts.append("<h3>Proposed unified diff</h3>")
+            if note := item.get("draft_note"):
+                parts.append(f"<p>{escape(note)}</p>")
             if item["redacted"]:
                 parts.append("<p>The credential is redacted; PatchPilot verifies the original file before editing.</p>")
             parts.append(f'<pre>{escape(item["patch"])}</pre>')

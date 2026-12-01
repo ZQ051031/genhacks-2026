@@ -2,6 +2,7 @@
 
 import json
 import re
+from pathlib import Path
 
 from .scanner import SEVERITIES
 
@@ -14,14 +15,18 @@ def summary(state):
 
 def summary_text(state):
     levels = " · ".join(f"{level}: {count}" for level, count in summary(state).items())
-    return f"{state['scanned']} Python file(s) analyzed · {len(state['findings'])} finding(s) · {levels}"
+    languages = state.get("languages", {"Python": state["scanned"]})
+    label = next(iter(languages)) if len(languages) == 1 else "source"
+    return f"{state['scanned']} {label} file(s) analyzed · {len(state['findings'])} finding(s) · {levels}"
 
 
 def result(state):
     return {
         "source": state["source"], "workspace": state["root"], "files_scanned": state["scanned"],
         "summary": summary(state), "warnings": state["warnings"],
-        "findings": [{key: item[key] for key in FIELDS} for item in state["findings"]],
+        "findings": [{**{key: item[key] for key in FIELDS},
+                      **({"draft_note": item["draft_note"]} if "draft_note" in item else {})}
+                     for item in state["findings"]],
     }
 
 
@@ -41,6 +46,8 @@ def render(state, fmt):
     if data["warnings"]:
         lines.extend(["## Scan warnings", "", fenced("\n".join(data["warnings"]))])
     for item in data["findings"]:
+        suffix = Path(item["path"]).suffix.lower()
+        language = "python" if suffix == ".py" else ("typescript" if suffix in {".ts", ".tsx"} else "javascript")
         lines.extend([
             f"## {item['id']} · {item['severity']} · {item['category']}",
             "",
@@ -49,8 +56,13 @@ def render(state, fmt):
             fenced(f"{item['path']}:{item['line']}"),
             item["why"],
             "",
-            fenced(item["snippet"], "python"),
+            fenced(item["snippet"], language),
         ])
+        if not item["patch"]:
+            lines.append(f"**No patch draft:** {item['draft_note']}\n")
+            continue
+        if note := item.get("draft_note"):
+            lines.extend([note, ""])
         if item["redacted"]:
             lines.extend(["Credential removal lines are redacted; PatchPilot verifies the original file before editing.", ""])
         lines.append(fenced(item["patch"], "diff"))

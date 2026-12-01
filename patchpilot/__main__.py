@@ -26,7 +26,13 @@ def review(store, state):
         if item["status"] == "applied":
             continue
         safe_print(f"\n{item['id']} · {item['severity']} · {item['category']} [{item['status']}]")
-        safe_print(f"{item['path']}:{item['line']}\n{item['snippet']}\n{item['why']}\n{item['patch']}")
+        safe_print(f"{item['path']}:{item['line']}\n{item['snippet']}\n{item['why']}")
+        if not item["patch"]:
+            safe_print(f"No patch draft: {item['draft_note']}")
+            continue
+        if note := item.get("draft_note"):
+            safe_print(note)
+        safe_print(item["patch"])
         if item["redacted"]:
             print("The credential is redacted; PatchPilot verifies the original file before editing.")
         while True:
@@ -44,7 +50,7 @@ def review(store, state):
 
 
 def parser():
-    cli = argparse.ArgumentParser(prog="python -m patchpilot", description="Local, approval-first Python code review.")
+    cli = argparse.ArgumentParser(prog="python -m patchpilot", description="Local, approval-first Python, JavaScript, and TypeScript code review.")
     commands = cli.add_subparsers(dest="command", required=True)
     scan = commands.add_parser("scan", help="scan a local folder or public GitHub repository")
     scan.add_argument("source")
@@ -73,7 +79,8 @@ def main(argv=None):
             safe_print(summary_text(state))
             safe_print(f"Workspace: {state['root']}")
             for finding in state["findings"]:
-                safe_print(f"{finding['id']} {finding['severity']:<8} {finding['category']} — {finding['path']}:{finding['line']}")
+                draft = "" if finding["patch"] else " (no patch draft)"
+                safe_print(f"{finding['id']} {finding['severity']:<8} {finding['category']} — {finding['path']}:{finding['line']}{draft}")
             for warning in state["warnings"]:
                 safe_print(f"Warning: {warning}", file=sys.stderr)
             write_reports(state, args.reports)
