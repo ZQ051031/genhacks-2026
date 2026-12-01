@@ -22,6 +22,7 @@ JSX_START = re.compile(r"<(?:[A-Za-z][\w.:-]*(?=[\s/>])|>)")
 LINE_BREAK = re.compile(r"[\r\n]")
 SECRET = re.compile(r"(?:^|_)(?:api_key|access_key|password|passwd|secret|token|credential)s?(?:_|$)", re.I)
 SELECT_VALUE = re.compile(r"SELECT [\w.*, ]+ FROM \w+ WHERE \w+\s*=\s*", re.I)
+QUERY_TEXT_KEYS = {"text", "sql"}
 
 
 @dataclass(frozen=True)
@@ -312,7 +313,7 @@ class Analysis:
         for a, b in chunks(tokens, self.pairs, start + 1, end - 1, ","):
             if tokens[a].text in {"...", "["}:
                 text = None
-            elif tokens[a].text == "text" or simple_string(tokens[a]) == "text":
+            elif tokens[a].text in QUERY_TEXT_KEYS or simple_string(tokens[a]) in QUERY_TEXT_KEYS:
                 if b == a + 1:
                     text = (a, b)
                 elif tokens[a + 1].text == ":" and a + 2 < b:
@@ -460,10 +461,12 @@ class Analysis:
             query = self.query_text(a, b)
             if query is not None and self.tainted_query(*query):
                 start_text, end_text = query
-                if start_text + 1 == end_text and tokens[start_text].text == "text" and tokens[a].text == "{":
+                config = tokens[a].text == "{"
+                shorthand = config and start_text + 1 == end_text and tokens[start_text - 1].text in {"{", ","}
+                if shorthand:
                     yield self.sql(receiver, a, b, config=True)
                 else:
-                    yield self.sql(receiver, start_text, end_text, config=tokens[a].text == "{")
+                    yield self.sql(receiver, start_text, end_text, config=config)
         dynamic_function = method == "Function" and not receiver and self.tainted(tokens[slice(*args[-1])])
         dynamic_parser = (method == "eval" and not receiver) or qualified in {
             "vm.runInContext", "vm.runInNewContext", "vm.runInThisContext",

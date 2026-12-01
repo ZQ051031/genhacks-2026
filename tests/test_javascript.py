@@ -270,6 +270,23 @@ db.query({text});
     assert 'values: [42], "text": (() =>' in findings[0]["patch"]
 
 
+def test_mysql_options_track_sql_text_inline_and_through_aliases():
+    source = """connection.query({sql: 'SELECT ?', values: [req.body.name]});
+const options = {'sql': 'SELECT ?', values: [req.body.name]};
+connection.execute(options);
+connection.query({sql: `SELECT ${req.body.name}`, values: [42]});
+const unsafe = {"sql": `SELECT ${req.body.name}`};
+const alias = unsafe;
+connection.execute(alias);
+const sql = `SELECT ${req.body.name}`;
+connection.query({sql});
+"""
+    findings = list(scan_javascript(source, "options.js"))
+    assert [item["line"] for item in findings] == [4, 7, 9]
+    assert all(item["category"] == "SQL injection" and item["patch"] for item in findings)
+    assert "sql: (() =>" in findings[0]["patch"] and "values: [42]" in findings[0]["patch"]
+
+
 def test_many_drafts_do_not_retokenize_whole_file_per_finding(monkeypatch):
     import patchpilot.javascript as javascript
 
