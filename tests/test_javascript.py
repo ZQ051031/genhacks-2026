@@ -287,6 +287,20 @@ connection.query({sql});
     assert "sql: (() =>" in findings[0]["patch"] and "values: [42]" in findings[0]["patch"]
 
 
+def test_postgres_text_takes_precedence_over_sql_regardless_of_order():
+    source = """db.query({text: 'SELECT 1', sql: req.body.query});
+db.query({sql: req.body.query, "text": 'SELECT 1'});
+const safe = {'text': 'SELECT 1', sql: req.body.query};
+db.query(safe);
+db.query({text: req.body.query, sql: 'SELECT 1'});
+const unsafe = {sql: 'SELECT 1', 'text': req.body.query};
+db.query(unsafe);
+"""
+    findings = list(scan_javascript(source, "config.js"))
+    assert [(item["line"], item["category"]) for item in findings] == [(5, "SQL injection"), (7, "SQL injection")]
+    assert "text: (() =>" in findings[0]["patch"] and "sql: 'SELECT 1'" in findings[0]["patch"]
+
+
 def test_many_drafts_do_not_retokenize_whole_file_per_finding(monkeypatch):
     import patchpilot.javascript as javascript
 

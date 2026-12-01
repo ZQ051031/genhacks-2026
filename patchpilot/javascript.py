@@ -309,18 +309,20 @@ class Analysis:
         tokens = self.tokens
         if tokens[start].text != "{" or self.pairs.get(start) != end - 1:
             return start, end
-        text = None
+        fields = {}
         for a, b in chunks(tokens, self.pairs, start + 1, end - 1, ","):
             if tokens[a].text in {"...", "["}:
-                text = None
-            elif tokens[a].text in QUERY_TEXT_KEYS or simple_string(tokens[a]) in QUERY_TEXT_KEYS:
+                fields.clear()
+                continue
+            key = simple_string(tokens[a]) if tokens[a].kind == "string" else tokens[a].text
+            if key in QUERY_TEXT_KEYS:
                 if b == a + 1:
-                    text = (a, b)
+                    fields[key] = (a, b)
                 elif tokens[a + 1].text == ":" and a + 2 < b:
-                    text = (a + 2, b)
+                    fields[key] = (a + 2, b)
                 else:
-                    text = None
-        return text
+                    fields[key] = None
+        return fields.get("text", fields.get("sql"))
 
     def tainted_query(self, start, end):
         if start + 1 == end and self.tokens[start].kind == "identifier":
