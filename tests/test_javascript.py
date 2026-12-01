@@ -320,3 +320,28 @@ const other = (value) / 2;
     assert scanned == 1 and not warnings
     item, = findings
     assert item["line"] == 5 and item["category"] == "Division by zero"
+
+
+def test_nested_findings_remain_visible_when_drafts_overlap(tmp_path):
+    from patchpilot.reports import render
+
+    project = tmp_path / "project"
+    project.mkdir()
+    target = project / "app.js"
+    target.write_text("const parsed = JSON.parse(\n    req.body.text + (1 / 0)\n);\n")
+    store = Store(tmp_path / "state")
+    state = store.scan(str(project))
+    outer, inner = state["findings"]
+    assert outer["category"] == "Unhandled exception" and outer["patch"]
+    assert "only this finding" in outer["draft_note"]
+    assert inner["category"] == "Division by zero" and inner["line"] == 2
+    assert "1 / 0" in inner["snippet"] and inner["patch"] is None
+    assert "overlaps" in inner["draft_note"] and state["warnings"]
+    assert "Review overlapping findings separately" in render(state, "md")
+    assert "Review overlapping findings separately" in page(state, "token", "/access")
+    with pytest.raises(ReviewError, match="No patch draft"):
+        store.decide(state, inner["id"], "approved")
+    store.decide(state, outer["id"], "approved")
+    store.apply(state, outer["id"])
+    remaining, = store.scan(str(project))["findings"]
+    assert remaining["category"] == "Division by zero" and remaining["patch"]

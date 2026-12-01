@@ -598,16 +598,21 @@ def scan_javascript(source, path):
 
     accepted = []
     candidate = []
+    overlapping = set()
+    active_draft = None
     cursor = 0
     for start, end, group, draft_note in sorted(drafts, key=lambda draft: (draft[2][0].start, -draft[2][-1].end)):
         if draft_note:
             accepted.append((start, end, group, draft_note))
             continue
         if group[0].start < cursor:
+            overlapping.add(active_draft)
+            accepted.append((start, end, group, "Draft overlaps another finding's patch. Review manually or rescan after applying that patch."))
             continue
         for item in group:
             candidate.extend((source[cursor:item.start], item.replacement))
             cursor = item.end
+        active_draft = len(accepted)
         accepted.append((start, end, group, None))
     if candidate:
         candidate.append(source[cursor:])
@@ -617,7 +622,7 @@ def scan_javascript(source, path):
             accepted = [(start, end, group, draft_note or invalid)
                         for start, end, group, draft_note in accepted]
 
-    for start, end, group, draft_note in accepted:
+    for index, (start, end, group, draft_note) in enumerate(accepted):
         first = group[0]
         secret = first.category == "Hardcoded credential"
         display = lines[start:end]
@@ -631,6 +636,8 @@ def scan_javascript(source, path):
         if draft_note:
             yield {**finding, "patch": None, "status": "unavailable", "draft_note": draft_note, "replacement": None}
             continue
+        if index in overlapping:
+            finding["draft_note"] = "This draft addresses only this finding. Review overlapping findings separately and rescan after applying."
         offset = positions[start]
         updated = source[offset:positions[end]]
         for item in reversed(group):

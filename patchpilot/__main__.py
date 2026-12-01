@@ -30,6 +30,8 @@ def review(store, state):
         if not item["patch"]:
             safe_print(f"No patch draft: {item['draft_note']}")
             continue
+        if note := item.get("draft_note"):
+            safe_print(note)
         safe_print(item["patch"])
         if item["redacted"]:
             print("The credential is redacted; PatchPilot verifies the original file before editing.")

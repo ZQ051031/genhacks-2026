@@ -25,7 +25,7 @@ def result(state):
         "source": state["source"], "workspace": state["root"], "files_scanned": state["scanned"],
         "summary": summary(state), "warnings": state["warnings"],
         "findings": [{**{key: item[key] for key in FIELDS},
-                      **({"draft_note": item["draft_note"]} if not item["patch"] else {})}
+                      **({"draft_note": item["draft_note"]} if "draft_note" in item else {})}
                      for item in state["findings"]],
     }
 
@@ -61,6 +61,8 @@ def render(state, fmt):
         if not item["patch"]:
             lines.append(f"**No patch draft:** {item['draft_note']}\n")
             continue
+        if note := item.get("draft_note"):
+            lines.extend([note, ""])
         if item["redacted"]:
             lines.extend(["Credential removal lines are redacted; PatchPilot verifies the original file before editing.", ""])
         lines.append(fenced(item["patch"], "diff"))

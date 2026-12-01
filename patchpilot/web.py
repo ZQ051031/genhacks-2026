@@ -69,6 +69,8 @@ def page(state, token, access_path, error=""):
                 parts.append(f'<p><strong>No patch draft:</strong> {escape(item["draft_note"])}</p></article>')
                 continue
             parts.append("<h3>Proposed unified diff</h3>")
+            if note := item.get("draft_note"):
+                parts.append(f"<p>{escape(note)}</p>")
             if item["redacted"]:
                 parts.append("<p>The credential is redacted; PatchPilot verifies the original file before editing.</p>")
             parts.append(f'<pre>{escape(item["patch"])}</pre>')
