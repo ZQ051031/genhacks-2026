@@ -218,6 +218,46 @@ def test_jsx_drafts_do_not_use_node(suffix, tmp_path, monkeypatch):
     assert "RangeError" in target.read_text()
 
 
+def test_jsx_detection_distinguishes_comparisons_from_expression_starts(tmp_path):
+    source = """const enabled = settings.default <limit && ready;
+const alternate = settings?.return <limit;
+const comparable = ordinary <limit && get() <limit && rows[0] <limit && 1 <limit;
+const label = ready ? <Yes /> : <No />;
+const fallback = () => <Fallback />;
+const prefix = typeof <Tag />;
+export default <View />;
+const ratio = 9 / 0;
+"""
+    path = tmp_path / "app.js"
+    path.write_text(source)
+    tokens = tokenize_source(source, path.name)
+    assert [token.text for token in tokens if token.kind == "jsx"] == [
+        "<Yes />", "<No />", "<Fallback />", "<Tag />", "<View />",
+    ]
+    findings, _, warnings, scanned = scan_tree(tmp_path)
+    assert scanned == 1 and not warnings
+    item, = findings
+    assert item["category"] == "Division by zero" and item["line"] == 8 and item["patch"]
+
+
+def test_lexer_failure_warning_reaches_cli_web_and_reports(tmp_path, monkeypatch, capsys):
+    monkeypatch.setenv("PATCHPILOT_HOME", str(tmp_path / "state"))
+    project = tmp_path / "project"
+    project.mkdir()
+    (project / "broken.js").write_text("const view = <Tag>;\n")
+    (project / "healthy.js").write_text("const ratio = 9 / 0;\n")
+    reports = tmp_path / "reports"
+    assert main(["scan", str(project), "--reports", str(reports)]) == 0
+    scan = capsys.readouterr()
+    warning = "broken.js: skipped (SyntaxError)"
+    assert f"Warning: {warning}" in scan.err and "Division by zero" in scan.out
+    assert warning in (reports / "patchpilot-report.md").read_text()
+    assert json.loads((reports / "patchpilot-report.json").read_text())["warnings"] == [warning]
+    state = Store(tmp_path / "state" / "cli").load()
+    html = page(state, "token", "/access")
+    assert "Scan warnings" in html and warning in html
+
+
 def test_validation_failure_is_reported_without_review_controls(tmp_path, monkeypatch, capsys):
     import patchpilot.javascript as javascript
 

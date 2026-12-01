@@ -19,6 +19,10 @@ EXPRESSION_PREFIX = {"(", "[", "{", ",", ";", "=", ":", "=>", "!", "?", "??", "|
 CONDITIONAL_HEADS = {"if", "while", "for"}
 CONTINUATION = {".", "?.", "+", "-", "*", "/", "?", ":", "=", "=>", "&&", "||", "??", ",", "as"}
 JSX_START = re.compile(r"<(?:[A-Za-z][\w.:-]*(?=[\s/>])|>)")
+JSX_OPERATORS = (EXPRESSION_PREFIX - {"return", "throw", "case"}) | set(
+    "+ - * / % ** ~ & | ^ == === != !== < > <= >= += -= *= /= %= **= &&= ||= ??= ...".split()
+)
+JSX_KEYWORDS = {"return", "throw", "case", "typeof", "void", "delete", "in", "instanceof"}
 LINE_BREAK = re.compile(r"[\r\n]")
 SECRET = re.compile(r"(?:^|_)(?:api_key|access_key|password|passwd|secret|token|credential)s?(?:_|$)", re.I)
 SELECT_VALUE = re.compile(r"SELECT [\w.*, ]+ FROM \w+ WHERE \w+\s*=\s*", re.I)
@@ -32,6 +36,19 @@ class Token:
     end: int
     kind: str = "operator"
     fields: tuple = ()
+
+
+def jsx_prefix(tokens):
+    if not tokens:
+        return True
+    last = tokens[-1]
+    if last.kind == "operator":
+        return last.text in JSX_OPERATORS
+    if last.kind != "identifier" or (len(tokens) > 1 and tokens[-2].text in {".", "?."}):
+        return False
+    return last.text in JSX_KEYWORDS or (
+        last.text == "default" and len(tokens) > 1 and tokens[-2].text == "export"
+    )
 
 
 class Lexer:
@@ -136,7 +153,7 @@ class Lexer:
             elif char == "/" and prefix and not source.startswith("/=", start):
                 self.quoted(char, regexp=True)
                 kind = "regex"
-            elif (char == "<" and self.jsx and (prefix or tokens[-1].text == "default")
+            elif (char == "<" and self.jsx and jsx_prefix(tokens)
                   and JSX_START.match(source, start)):
                 self.jsx_element()
                 kind = "jsx"
