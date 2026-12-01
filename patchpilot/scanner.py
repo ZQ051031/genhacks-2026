@@ -1,4 +1,4 @@
-"""Inspect Python source without executing it and propose localized repairs."""
+"""Inspect source without executing it and propose localized repairs."""
 
 import ast
 import builtins
@@ -11,8 +11,11 @@ import tokenize
 from dataclasses import dataclass
 from pathlib import Path
 
+from .javascript import SUFFIXES as JAVASCRIPT_SUFFIXES, scan_javascript, tokenize_source
+
 SEVERITIES = ("Critical", "High", "Medium", "Low")
 SKIP_DIRS = {"__pycache__", "node_modules", "venv", "vendor", "site-packages"}
+BUILD_DIRS = {"dist", "build"}
 SECRET_NAME = re.compile(r"(?:^|_)(?:password|passwd|api_key|secret|token|credential)s?(?:_|$)", re.I)
 SQL_SELECT = re.compile(r"SELECT [\w*,. ]+ FROM \w+ WHERE \w+\s*=\s*", re.I)
 
@@ -325,7 +328,14 @@ def scan_source(source, path, encoding="utf-8"):
     return results
 
 
-def scan_tree(root: Path):
+def validate_source(source, path):
+    if Path(path).suffix.lower() in JAVASCRIPT_SUFFIXES:
+        tokenize_source(source, path)
+    else:
+        compile(source, path, "exec")
+
+
+def scan_tree(root: Path, languages=None):
     findings, warnings, files = [], [], {}
     scanned = 0
 
@@ -338,7 +348,14 @@ def scan_tree(root: Path):
                          and not (Path(directory) / name).is_symlink())
         for name in sorted(names):
             path = Path(directory) / name
-            if path.suffix != ".py" or path.is_symlink() or not path.is_file():
+            suffix = path.suffix.lower()
+            javascript = suffix in JAVASCRIPT_SUFFIXES
+            if suffix != ".py" and not javascript:
+                continue
+            if javascript and (name.lower().endswith(".min.js")
+                               or BUILD_DIRS.intersection(path.relative_to(root).parts[:-1])):
+                continue
+            if path.is_symlink() or not path.is_file():
                 continue
             relative = path.relative_to(root).as_posix()
             if any(ord(char) < 32 or ord(char) == 127 for char in relative):
@@ -350,12 +367,19 @@ def scan_tree(root: Path):
                 if len(raw) > 1_000_000:
                     warnings.append(f"{relative}: exceeds the 1 MB analysis limit")
                     continue
-                encoding, _ = tokenize.detect_encoding(io.BytesIO(raw).readline)
-                found = scan_source(raw.decode(encoding), relative, encoding)
+                if javascript:
+                    encoding = "utf-8-sig" if raw.startswith(b"\xef\xbb\xbf") else "utf-8"
+                    found = list(scan_javascript(raw.decode(encoding), relative))
+                else:
+                    encoding, _ = tokenize.detect_encoding(io.BytesIO(raw).readline)
+                    found = scan_source(raw.decode(encoding), relative, encoding)
             except (OSError, UnicodeError, SyntaxError, LookupError, RecursionError) as exc:
                 warnings.append(f"{relative}: skipped ({type(exc).__name__})")
                 continue
             scanned += 1
+            if languages is not None:
+                language = "JavaScript/TypeScript" if javascript else "Python"
+                languages[language] = languages.get(language, 0) + 1
             if found:
                 files[relative] = {"sha256": digest(raw), "encoding": encoding}
                 findings.extend(found)

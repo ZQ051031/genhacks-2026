@@ -11,7 +11,7 @@ from contextlib import closing, contextmanager
 from pathlib import Path
 from uuid import uuid4
 
-from .scanner import digest, scan_tree, source_lines
+from .scanner import digest, scan_tree, source_lines, validate_source
 
 GITHUB_URL = re.compile(r"https://github\.com/[\w.-]+/[\w.-]+/?", re.ASCII)
 
@@ -159,10 +159,11 @@ class Store:
             root = Path(source).expanduser().resolve()
             if not root.is_dir():
                 raise ReviewError("The local path is not a directory.")
-        findings, files, warnings, scanned = scan_tree(root)
+        languages = {}
+        findings, files, warnings, scanned = scan_tree(root, languages)
         state = {
             "run_id": run_id, "source": source, "root": str(root),
-            "findings": findings, "files": files, "warnings": warnings, "scanned": scanned,
+            "findings": findings, "files": files, "warnings": warnings, "scanned": scanned, "languages": languages,
         }
         with self.locked():
             self.save(state)
@@ -182,6 +183,8 @@ class Store:
             finding = self.find(state, finding_id)
             if finding["status"] == "applied":
                 raise ReviewError("This patch has already been applied.")
+            if decision == "approved":
+                source_snapshot(state, finding)
             finding["status"] = decision
             self.save(state)
 
@@ -194,14 +197,7 @@ class Store:
         finding = self.find(state, finding_id)
         if finding["status"] != "approved":
             raise ReviewError("Only an explicitly approved patch can be applied.")
-        root = Path(state["root"])
-        target = root / finding["path"]
-        if target.resolve() != target or not target.is_file():
-            raise ReviewError("Patch target is missing or now points somewhere else; rescan before applying.")
-        snapshot = state["files"][finding["path"]]
-        original = target.read_bytes()
-        if digest(original) != snapshot["sha256"]:
-            raise ReviewError("The file changed since the scan or last applied patch; rescan and review again.")
+        target, snapshot, original = source_snapshot(state, finding)
         start, end = finding["start"], finding["end"]
         offset = 0
         for other in state["findings"]:
@@ -215,13 +211,24 @@ class Store:
         lines = source_lines(original.decode(encoding))
         candidate = "".join(lines[:start + offset] + finding["replacement"] + lines[end + offset:])
         try:
-            compile(candidate, finding["path"], "exec")
+            validate_source(candidate, finding["path"])
             updated = candidate.encode(encoding)
-        except (SyntaxError, UnicodeError):
-            raise ReviewError("This patch no longer produces valid Python; rescan before applying.") from None
-        recovery = publish_source(target, snapshot["sha256"], updated, root)
+        except (SyntaxError, UnicodeError, RecursionError):
+            raise ReviewError("This patch no longer produces valid source; rescan before applying.") from None
+        recovery = publish_source(target, snapshot["sha256"], updated, Path(state["root"]))
         snapshot["sha256"] = digest(updated)
         finding["status"] = "applied"
         finding["recovery"] = str(recovery)
         self.save(state)
         return target
+
+
+def source_snapshot(state, finding):
+    target = Path(state["root"]) / finding["path"]
+    if target.resolve() != target or not target.is_file():
+        raise ReviewError("Patch target is missing or now points somewhere else; rescan before reviewing it.")
+    snapshot = state["files"][finding["path"]]
+    original = target.read_bytes()
+    if digest(original) != snapshot["sha256"]:
+        raise ReviewError("The file changed since the scan or last applied patch; rescan and review again.")
+    return target, snapshot, original

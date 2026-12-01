@@ -44,7 +44,7 @@ def review(store, state):
 
 
 def parser():
-    cli = argparse.ArgumentParser(prog="python -m patchpilot", description="Local, approval-first Python code review.")
+    cli = argparse.ArgumentParser(prog="python -m patchpilot", description="Local, approval-first Python, JavaScript, and TypeScript code review.")
     commands = cli.add_subparsers(dest="command", required=True)
     scan = commands.add_parser("scan", help="scan a local folder or public GitHub repository")
     scan.add_argument("source")

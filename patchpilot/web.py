@@ -35,7 +35,7 @@ def page(state, token, access_path, error=""):
         '<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">',
         f'<title>PatchPilot · Review workspace</title><link rel="icon" href="data:,"><style>{STYLE}</style><main>',
         '<header><span class="eyebrow">GENHACKS 2026 · LOCAL CODE REVIEW</span><h1>PatchPilot</h1>',
-        '<p class="muted">Scan Python, inspect the evidence, and decide exactly what changes.</p></header>',
+        '<p class="muted">Scan Python, JavaScript, or TypeScript. Inspect the evidence and decide exactly what changes.</p></header>',
         f'<section class="panel"><form method="post" action="{access_path}/scan">',
         token_field,
         '<label for="source">Repository URL or local folder</label><div class="row">',

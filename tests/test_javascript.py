@@ -1,0 +1,161 @@
+import json
+import shutil
+import subprocess
+from pathlib import Path
+
+import pytest
+
+from patchpilot.javascript import scan_javascript, tokenize_source
+from patchpilot.review import ReviewError, Store
+from patchpilot.scanner import scan_tree
+
+EXAMPLES = Path(__file__).resolve().parents[1] / "examples"
+PLANTED = {
+    9: ("Hardcoded credential", "process.env"),
+    13: ("SQL injection", "WHERE name = $1"),
+    17: ("Unsafe deserialization", "non-executable data format"),
+    21: ("Command injection", "without a shell"),
+    25: ("Weak cryptography", "sha256"),
+    29: ("Insecure randomness", "crypto.getRandomValues"),
+    34: ("Path traversal", "realpathSync"),
+    38: ("Unescaped HTML output", "textContent"),
+    42: ("Unhandled exception", "catch"),
+    46: ("Division by zero", "RangeError"),
+}
+
+
+@pytest.mark.parametrize("line", PLANTED)
+def test_fixture_rule_has_evidence_and_valid_draft(line, tmp_path):
+    path = tmp_path / "app.mjs"
+    path.write_bytes((EXAMPLES / "vulnerable-js-app" / "app.mjs").read_bytes())
+    source = path.read_text()
+    category, fixed = PLANTED[line]
+    item, = [item for item in scan_javascript(source, path.name) if item["line"] == line]
+    assert item["category"] == category
+    assert item["path"] == path.name and item["severity"] in {"High", "Medium"}
+    assert item["why"] and item["patch"].startswith("--- a/app.mjs\n+++ b/app.mjs\n@@ ")
+    assert fixed in item["patch"]
+    if item["redacted"]:
+        assert "FAKE_DEMO_VALUE" not in json.dumps(item)
+    else:
+        assert item["snippet"] == source.splitlines()[line - 1]
+        if git := shutil.which("git"):
+            subprocess.run([git, "apply", "--check", "--unidiff-zero", "-"], cwd=tmp_path,
+                           input=item["patch"], text=True, capture_output=True, check=True)
+    lines = source.splitlines(keepends=True)
+    lines[item["start"]:item["end"]] = item["replacement"]
+    candidate = "".join(lines)
+    tokenize_source(candidate, path.name)
+    if node := shutil.which("node"):
+        path.write_text(candidate)
+        result = subprocess.run([node, "--check", str(path)], capture_output=True, text=True)
+        assert result.returncode == 0, result.stderr
+
+
+def test_fixture_meets_adoption_bar_without_false_positives(tmp_path):
+    project = tmp_path / "demo"
+    shutil.copytree(EXAMPLES / "vulnerable-js-app", project)
+    store = Store(tmp_path / "state")
+    state = store.scan(str(project))
+    assert state["scanned"] == 1 and not state["warnings"]
+    assert state["languages"] == {"JavaScript/TypeScript": 1}
+    assert {item["line"]: item["category"] for item in state["findings"]} == {
+        line: category for line, (category, _) in PLANTED.items()
+    }
+    assert len(state["findings"]) == 10
+    for item in state["findings"]:
+        store.decide(state, item["id"], "approved")
+        store.apply(state, item["id"])
+    assert all(item["status"] == "applied" for item in store.load()["findings"])
+    if node := shutil.which("node"):
+        subprocess.run([node, "--check", str(project / "app.mjs")], check=True, capture_output=True)
+
+
+def test_js_review_refuses_unapproved_and_stale_source(tmp_path):
+    project = tmp_path / "project"
+    project.mkdir()
+    target = project / "app.js"
+    initial = "function render(res, req) { return res.send(req.body.text); }\n"
+    target.write_text(initial)
+    store = Store(tmp_path / "state")
+    state = store.scan(str(project))
+    identifier = state["findings"][0]["id"]
+    with pytest.raises(ReviewError, match="explicitly approved"):
+        store.apply(state, identifier)
+    assert target.read_text() == initial
+    edited = initial + "// external save\n"
+    target.write_text(edited)
+    with pytest.raises(ReviewError, match="file changed"):
+        store.decide(state, identifier, "approved")
+    assert store.find(store.load(), identifier)["status"] == "pending"
+
+    state = store.scan(str(project))
+    store.decide(state, identifier, "approved")
+    assert target.read_text() == edited
+    later = edited + "// another save\n"
+    target.write_text(later)
+    with pytest.raises(ReviewError, match="file changed"):
+        store.apply(state, identifier)
+    assert target.read_text() == later
+
+
+def test_typescript_and_jsx_discovery_ignores_build_outputs(tmp_path):
+    for suffix in (".js", ".mjs", ".cjs", ".ts", ".tsx", ".jsx"):
+        typed = "req: {body: {text: string}}" if suffix in {".ts", ".tsx"} else "req"
+        markup = "const title = <strong>It's ready</strong>;\n" if suffix in {".jsx", ".tsx"} else ""
+        (tmp_path / f"example{suffix}").write_text(
+            markup + f"function parse({typed}) {{ return JSON.parse(req.body.text); }}\n"
+        )
+    for directory in ("node_modules", "dist", "build"):
+        path = tmp_path / directory
+        path.mkdir()
+        (path / "ignored.js").write_text("const x = 1 / 0;")
+    (tmp_path / "vendor.min.js").write_text("const x = 1 / 0;")
+    findings, _, warnings, scanned = scan_tree(tmp_path)
+    assert scanned == 6 and not warnings
+    assert len(findings) == 6 and {item["category"] for item in findings} == {"Unhandled exception"}
+
+
+def test_lexer_ignores_comments_strings_regex_and_safe_sinks():
+    source = r"""
+    // const apiKey = "ignored"; eval(req.body.code);
+    const text = "JSON.parse(req.body.text); const ratio = 3 / 0;";
+    const re = /eval\(req\.body\)|div\/0/gi;
+    const label = `A literal mentioning eval(req.body.value)`;
+    const safe = 9 / 3;
+    const floating = 9 / 0 ** 0;
+    db.query("SELECT name FROM users WHERE name = $1", [req.query.name]);
+    try { JSON.parse(req.body.text); } catch { /* handled above */ }
+    element.textContent = req.query.text;
+    """
+    assert not list(scan_javascript(source, "safe.js"))
+
+
+def test_concatenated_postgres_query_uses_parameters_not_request_text():
+    source = """
+    const {Pool} = require("pg");
+    const pool = new Pool();
+    const field = request.params.name;
+    pool.query("SELECT name FROM users WHERE name = '" + field + "'");
+    """
+    finding, = scan_javascript(source, "lookup.cjs")
+    assert finding["category"] == "SQL injection"
+    assert '"SELECT name FROM users WHERE name = $1", [`${field}`]' in finding["patch"]
+
+
+def test_shared_line_credential_fixes_never_include_literal_values():
+    source = ('const apiKey = "FAKE_TEST_FIRST", accessToken = "FAKE_TEST_SECOND"; '
+              'let password; password = "FAKE_TEST_THIRD";\n')
+    finding, = scan_javascript(source, "config.ts")
+    assert finding["redacted"]
+    assert "FAKE_TEST" not in json.dumps(finding)
+    assert 'process.env["apiKey"], accessToken = process.env["accessToken"]' in finding["patch"]
+    assert 'password = process.env["password"]' in finding["patch"]
+
+
+def test_malformed_javascript_does_not_abort_mixed_language_scan(tmp_path):
+    (tmp_path / "broken.js").write_text("const value = 1 / 0x_;\n")
+    (tmp_path / "demo.py").write_text("value = 1 / 0\n")
+    findings, _, warnings, scanned = scan_tree(tmp_path)
+    assert scanned == 1 and [item["path"] for item in findings] == ["demo.py"]
+    assert warnings == ["broken.js: skipped (SyntaxError)"]
