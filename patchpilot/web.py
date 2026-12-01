@@ -64,8 +64,11 @@ def page(state, token, access_path, error=""):
                 f'<span class="badge">{escape(status)}</span></div><h2>{identifier} · {escape(item["category"])}</h2>',
                 f'<p><code>{escape(item["path"])}:{item["line"]}</code></p>',
                 f'<pre>{escape(item["snippet"])}</pre><p>{escape(item["why"])}</p>',
-                "<h3>Proposed unified diff</h3>",
             ])
+            if not item["patch"]:
+                parts.append(f'<p><strong>No patch draft:</strong> {escape(item["draft_note"])}</p></article>')
+                continue
+            parts.append("<h3>Proposed unified diff</h3>")
             if item["redacted"]:
                 parts.append("<p>The credential is redacted; PatchPilot verifies the original file before editing.</p>")
             parts.append(f'<pre>{escape(item["patch"])}</pre>')

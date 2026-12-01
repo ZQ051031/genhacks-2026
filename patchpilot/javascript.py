@@ -10,7 +10,7 @@ import subprocess
 from dataclasses import dataclass
 
 SUFFIXES = {".js", ".jsx", ".mjs", ".cjs", ".ts", ".tsx"}
-JSX_SUFFIXES = {".jsx", ".tsx"}
+JSX_SUFFIXES = SUFFIXES - {".ts"}
 IDENTIFIER = re.compile(r"[$\w][\w$]*", re.UNICODE)
 NUMBER = re.compile(r"(?:0[xX][a-fA-F0-9_]+|0[bB][01_]+|0[oO][0-7_]+|(?:\d[\d_]*(?:\.[\d_]*)?|\.\d[\d_]*)(?:[eE][+-]?[\d_]+)?)(?:n)?")
 OPERATORS = re.compile(r"\?\.|\?\?=?|=>|={2,3}|!={1,2}|\*\*=?|&&=?|\|\|=?|[+-]{2}|[+*/%<>-]=|\.\.\.")
@@ -135,7 +135,8 @@ class Lexer:
             elif char == "/" and prefix and not source.startswith("/=", start):
                 self.quoted(char, regexp=True)
                 kind = "regex"
-            elif char == "<" and self.jsx and prefix and JSX_START.match(source, start):
+            elif (char == "<" and self.jsx and (prefix or tokens[-1].text == "default")
+                  and JSX_START.match(source, start)):
                 self.jsx_element()
                 kind = "jsx"
             elif match := NUMBER.match(source, start):
@@ -173,11 +174,15 @@ def tokenize_source(source, path):
     return Lexer(source, "." + path.rsplit(".", 1)[-1].lower() in JSX_SUFFIXES).code()
 
 
+def contains_jsx(tokens):
+    return any(token.kind == "jsx" or any(contains_jsx(field[2]) for field in token.fields) for token in tokens)
+
+
 def validate_javascript(source, path):
-    tokenize_source(source, path)
+    tokens = tokenize_source(source, path)
     suffix = "." + path.rsplit(".", 1)[-1].lower()
     modes = {".js": ("commonjs", "module"), ".mjs": ("module",), ".cjs": ("commonjs",)}
-    if suffix in modes and (node := shutil.which("node")):
+    if suffix in modes and not contains_jsx(tokens) and (node := shutil.which("node")):
         env = {key: value for key, value in os.environ.items() if key != "NODE_OPTIONS"}
         for mode in modes[suffix]:
             try:
@@ -572,6 +577,7 @@ def scan_javascript(source, path):
         else:
             credentials.append([repair])
     redacted = {line for group in credentials for item in group for line in range(*line_range(item))}
+    invalid = "Draft validation failed; fix this finding manually."
     drafts = []
     for group in credentials + groups:
         first, last = group[0], group[-1]
@@ -579,48 +585,59 @@ def scan_javascript(source, path):
         secret = first.category == "Hardcoded credential"
         if not secret and any(line in redacted for line in range(start, end)):
             continue
+        draft_note = None
         try:
             for item in group:
                 tokenize_source(item.replacement, path)
         except (SyntaxError, RecursionError):
-            continue
-        drafts.append((start, end, group))
+            draft_note = invalid
+        drafts.append((start, end, group, draft_note))
 
     accepted = []
     candidate = []
     cursor = 0
-    for start, end, group in sorted(drafts, key=lambda draft: (draft[2][0].start, -draft[2][-1].end)):
+    for start, end, group, draft_note in sorted(drafts, key=lambda draft: (draft[2][0].start, -draft[2][-1].end)):
+        if draft_note:
+            accepted.append((start, end, group, draft_note))
+            continue
         if group[0].start < cursor:
             continue
         for item in group:
             candidate.extend((source[cursor:item.start], item.replacement))
             cursor = item.end
-        accepted.append((start, end, group))
-    if not accepted:
-        return
-    candidate.append(source[cursor:])
-    try:
-        validate_javascript("".join(candidate), path)
-    except (SyntaxError, RecursionError):
-        return
+        accepted.append((start, end, group, None))
+    if candidate:
+        candidate.append(source[cursor:])
+        try:
+            validate_javascript("".join(candidate), path)
+        except (SyntaxError, RecursionError):
+            accepted = [(start, end, group, draft_note or invalid)
+                        for start, end, group, draft_note in accepted]
 
-    for start, end, group in accepted:
+    for start, end, group, draft_note in accepted:
         first = group[0]
         secret = first.category == "Hardcoded credential"
+        display = lines[start:end]
+        if secret:
+            display = ["[REDACTED CREDENTIAL]" + ("\n" if line.endswith("\n") else "") for line in display]
+        finding = {
+            "path": path, "line": start + 1, "snippet": "".join(display).rstrip("\r\n"),
+            "severity": first.severity, "category": first.category, "why": first.why,
+            "redacted": secret, "start": start, "end": end,
+        }
+        if draft_note:
+            yield {**finding, "patch": None, "status": "unavailable", "draft_note": draft_note, "replacement": None}
+            continue
         offset = positions[start]
         updated = source[offset:positions[end]]
         for item in reversed(group):
             updated = updated[:item.start - offset] + item.replacement + updated[item.end - offset:]
         replacement = list(io.StringIO(updated, newline=""))
-        display = lines[start:end]
-        if secret:
-            display = ["[REDACTED CREDENTIAL]" + ("\n" if line.endswith("\n") else "") for line in display]
         header = f"--- a/{path}\n+++ b/{path}\n@@ -{start + 1},{end - start} +{start + 1},{len(replacement)} @@\n"
         changes = ["-" + line for line in display] + ["+" + line for line in replacement]
         yield {
-            "path": path, "line": start + 1, "snippet": "".join(display).rstrip("\r\n"),
-            "severity": first.severity, "category": first.category, "why": first.why,
+            **finding,
             "patch": header + "".join(line if line.endswith("\n") else line + "\n\\ No newline at end of file\n"
                                      for line in changes),
-            "redacted": secret, "status": "pending", "start": start, "end": end, "replacement": replacement,
+            "status": "pending", "replacement": replacement,
         }

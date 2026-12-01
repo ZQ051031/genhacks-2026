@@ -26,7 +26,11 @@ def review(store, state):
         if item["status"] == "applied":
             continue
         safe_print(f"\n{item['id']} · {item['severity']} · {item['category']} [{item['status']}]")
-        safe_print(f"{item['path']}:{item['line']}\n{item['snippet']}\n{item['why']}\n{item['patch']}")
+        safe_print(f"{item['path']}:{item['line']}\n{item['snippet']}\n{item['why']}")
+        if not item["patch"]:
+            safe_print(f"No patch draft: {item['draft_note']}")
+            continue
+        safe_print(item["patch"])
         if item["redacted"]:
             print("The credential is redacted; PatchPilot verifies the original file before editing.")
         while True:
@@ -73,7 +77,8 @@ def main(argv=None):
             safe_print(summary_text(state))
             safe_print(f"Workspace: {state['root']}")
             for finding in state["findings"]:
-                safe_print(f"{finding['id']} {finding['severity']:<8} {finding['category']} — {finding['path']}:{finding['line']}")
+                draft = "" if finding["patch"] else " (no patch draft)"
+                safe_print(f"{finding['id']} {finding['severity']:<8} {finding['category']} — {finding['path']}:{finding['line']}{draft}")
             for warning in state["warnings"]:
                 safe_print(f"Warning: {warning}", file=sys.stderr)
             write_reports(state, args.reports)

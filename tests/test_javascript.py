@@ -5,9 +5,11 @@ from pathlib import Path
 
 import pytest
 
+from patchpilot.__main__ import main
 from patchpilot.javascript import scan_javascript, tokenize_source
 from patchpilot.review import ReviewError, Store
 from patchpilot.scanner import scan_tree, validate_source
+from patchpilot.web import page
 
 EXAMPLES = Path(__file__).resolve().parents[1] / "examples"
 PLANTED = {
@@ -189,10 +191,69 @@ def test_node_validation_rejects_balanced_but_invalid_drafts(monkeypatch):
     import patchpilot.javascript as javascript
 
     monkeypatch.setattr(javascript.Analysis, "disabled", staticmethod(lambda *_: "const invalid"))
-    assert not list(scan_javascript("eval(req.body.code);", "example.js"))
+    item, = scan_javascript("eval(req.body.code);", "example.js")
+    assert item["category"] == "Unsafe deserialization" and item["patch"] is None
     with pytest.raises(SyntaxError, match="JavaScript syntax check failed"):
         validate_source("const invalid;", "example.js")
     validate_source("export const valid = 1;", "example.js")
+
+
+@pytest.mark.parametrize("suffix", [".js", ".jsx", ".tsx"])
+def test_jsx_drafts_do_not_use_node(suffix, tmp_path, monkeypatch):
+    def unexpected_node(_):
+        pytest.fail("JSX must use tokenizer validation")
+
+    monkeypatch.setattr(shutil, "which", unexpected_node)
+    project = tmp_path / "project"
+    project.mkdir()
+    target = project / f"card{suffix}"
+    target.write_text("export default <strong>It's ready</strong>;\nconst ratio = 9 / 0;\n")
+    store = Store(tmp_path / "state")
+    state = store.scan(str(project))
+    item, = state["findings"]
+    assert item["category"] == "Division by zero" and item["patch"]
+    assert not state["warnings"]
+    store.decide(state, item["id"], "approved")
+    store.apply(state, item["id"])
+    assert "RangeError" in target.read_text()
+
+
+def test_validation_failure_is_reported_without_review_controls(tmp_path, monkeypatch, capsys):
+    import patchpilot.javascript as javascript
+
+    def invalid(*_):
+        raise SyntaxError("invalid draft")
+
+    monkeypatch.setattr(javascript, "validate_javascript", invalid)
+    monkeypatch.setenv("PATCHPILOT_HOME", str(tmp_path / "state"))
+    project = tmp_path / "project"
+    project.mkdir()
+    target = project / "app.js"
+    source = "const ratio = 9 / 0;\n"
+    target.write_text(source)
+    reports = tmp_path / "reports"
+    assert main(["scan", str(project), "--reports", str(reports)]) == 0
+    scan = capsys.readouterr()
+    assert "Division by zero" in scan.out and "(no patch draft)" in scan.out
+    assert "Warning: app.js:" in scan.err
+    assert main(["review"]) == 0
+    assert "No patch draft: Draft validation failed" in capsys.readouterr().out
+
+    assert "No patch draft:" in (reports / "patchpilot-report.md").read_text()
+    data = json.loads((reports / "patchpilot-report.json").read_text())
+    item, = data["findings"]
+    assert item["patch"] is None and item["status"] == "unavailable" and "validation failed" in item["draft_note"]
+    assert data["warnings"]
+    store = Store(tmp_path / "state" / "cli")
+    state = store.load()
+    html = page(state, "token", "/access")
+    assert "Scan warnings" in html and "No patch draft:" in html and "Division by zero" in html
+    assert 'value="approved"' not in html and 'value="apply"' not in html
+    with pytest.raises(ReviewError, match="No patch draft"):
+        store.decide(state, item["id"], "approved")
+    with pytest.raises(ReviewError, match="No patch draft"):
+        store.apply(state, item["id"])
+    assert target.read_text() == source
 
 
 def test_postgres_config_taints_only_query_text():

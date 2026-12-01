@@ -181,6 +181,8 @@ class Store:
         with self.locked():
             self.refresh(state)
             finding = self.find(state, finding_id)
+            if not finding["patch"]:
+                raise ReviewError("No patch draft is available for this finding.")
             if finding["status"] == "applied":
                 raise ReviewError("This patch has already been applied.")
             if decision == "approved":
@@ -195,6 +197,8 @@ class Store:
 
     def apply_approved(self, state, finding_id):
         finding = self.find(state, finding_id)
+        if not finding["patch"]:
+            raise ReviewError("No patch draft is available for this finding.")
         if finding["status"] != "approved":
             raise ReviewError("Only an explicitly approved patch can be applied.")
         target, snapshot, original = source_snapshot(state, finding)

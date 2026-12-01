@@ -370,6 +370,8 @@ def scan_tree(root: Path, languages=None):
                 if javascript:
                     encoding = "utf-8-sig" if raw.startswith(b"\xef\xbb\xbf") else "utf-8"
                     found = list(scan_javascript(raw.decode(encoding), relative))
+                    if any(not item["patch"] for item in found):
+                        warnings.append(f"{relative}: some findings have no patch draft; see the individual findings.")
                 else:
                     encoding, _ = tokenize.detect_encoding(io.BytesIO(raw).readline)
                     found = scan_source(raw.decode(encoding), relative, encoding)
