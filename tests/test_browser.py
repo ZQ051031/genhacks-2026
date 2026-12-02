@@ -109,9 +109,28 @@ class DevTools:
 def chrome_binary():
     if override := os.environ.get("PATCHPILOT_CHROME"):
         return shutil.which(override)
-    bundled = Path("/opt/.devin/chrome/chrome").glob("linux-*/chrome-linux64/chrome")
-    return next((str(path) for path in sorted(bundled, reverse=True) if os.access(path, os.X_OK)),
-                None) or shutil.which("google-chrome") or shutil.which("chromium") or shutil.which("chromium-browser")
+    for name in ("google-chrome", "google-chrome-stable", "chromium", "chromium-browser", "chrome"):
+        if binary := shutil.which(name):
+            return binary
+    return None
+
+
+def test_chrome_binary_uses_override_then_path(monkeypatch):
+    checked = []
+
+    def which(name):
+        checked.append(name)
+        return {"custom-chrome": "/browser/custom-chrome", "chrome": "/browser/chrome"}.get(name)
+
+    monkeypatch.setattr(shutil, "which", which)
+    monkeypatch.setenv("PATCHPILOT_CHROME", "custom-chrome")
+    assert chrome_binary() == "/browser/custom-chrome"
+    assert checked == ["custom-chrome"]
+
+    checked.clear()
+    monkeypatch.delenv("PATCHPILOT_CHROME")
+    assert chrome_binary() == "/browser/chrome"
+    assert checked == ["google-chrome", "google-chrome-stable", "chromium", "chromium-browser", "chrome"]
 
 
 @contextmanager
