@@ -278,6 +278,40 @@ const ratio = 9 / 0;
     assert item["category"] == "Division by zero" and item["line"] == 9 and item["patch"]
 
 
+@pytest.mark.parametrize("source", [
+    "const x = y as Foo<number> / 2;",
+    "const z = a as Bar<Baz> / b;",
+    "const w = foo<Map<string, number>> / 2;",
+])
+def test_generic_closer_before_division_does_not_skip_file(source, tmp_path):
+    path = tmp_path / "app.ts"
+    path.write_text(source + "\nconst ratio = 9 / 0;\n")
+    tokens = tokenize_source(source, path.name)
+    assert [(token.text, token.kind) for token in tokens if token.text.startswith("/")] == [("/", "operator")]
+    findings, _, warnings, scanned = scan_tree(tmp_path)
+    assert scanned == 1 and not warnings
+    item, = findings
+    assert item["line"] == 2 and item["category"] == "Division by zero" and item["patch"]
+
+
+def test_generic_closer_disambiguates_regex_and_division():
+    source = """const a = item as namespace.Box<Map<string, Array<number>>> / 2 / 3;
+const b = foo<Bar>(x) / 2;
+const c = item as const / 2;
+const d = a > /re/.test(s);
+const e = a < b > /re/.test(s);
+const f = a >> /[>]/.test(s);
+const g = item as Box<(value: number) => string> / 2;
+const h = item as Box<number> / /re/.test(s);
+"""
+    tokens = tokenize_source(source, "app.ts")
+    assert [(token.text, token.kind) for token in tokens if token.text.startswith("/")] == [
+        ("/", "operator"), ("/", "operator"), ("/", "operator"), ("/", "operator"),
+        ("/re/", "regex"), ("/re/", "regex"), ("/[>]/", "regex"),
+        ("/", "operator"), ("/", "operator"), ("/re/", "regex"),
+    ]
+
+
 def test_lexer_failure_warning_reaches_cli_web_and_reports(tmp_path, monkeypatch, capsys):
     monkeypatch.setenv("PATCHPILOT_HOME", str(tmp_path / "state"))
     project = tmp_path / "project"

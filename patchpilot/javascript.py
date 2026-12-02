@@ -11,6 +11,7 @@ from dataclasses import dataclass
 
 SUFFIXES = {".js", ".jsx", ".mjs", ".cjs", ".ts", ".tsx"}
 JSX_SUFFIXES = SUFFIXES - {".ts"}
+TYPESCRIPT_SUFFIXES = {".ts", ".tsx"}
 IDENTIFIER = re.compile(r"[$\w][\w$]*", re.UNICODE)
 NUMBER = re.compile(r"(?:0[xX][a-fA-F0-9_]+|0[bB][01_]+|0[oO][0-7_]+|(?:\d[\d_]*(?:\.[\d_]*)?|\.\d[\d_]*)(?:[eE][+-]?[\d_]+)?)(?:n)?")
 ASSIGNMENTS = set("= += -= *= /= %= **= <<= >>= >>>= &= ^= |= &&= ||= ??=".split())
@@ -30,6 +31,10 @@ LINE_BREAK = re.compile(r"[\r\n]")
 SECRET = re.compile(r"(?:^|_)(?:api_key|access_key|password|passwd|secret|token|credential)s?(?:_|$)", re.I)
 SELECT_VALUE = re.compile(r"SELECT [\w.*, ]+ FROM \w+ WHERE \w+\s*=\s*", re.I)
 QUERY_TEXT_KEYS = {"text", "sql"}
+ANGLE_OPENERS = {"<", "<<"}
+ANGLE_CLOSERS = {">", ">>", ">>>"}
+TYPE_OPERATORS = {".", ",", "|", "&", "?", ":", "=>", "...", "-"}
+OPENING_FOR = {close: opening for opening, close in BRACKETS.items()}
 
 
 @dataclass(frozen=True)
@@ -54,10 +59,44 @@ def expression_prefix(tokens):
     )
 
 
+def type_argument_opener(tokens):
+    if not tokens or tokens[-1].text not in ANGLE_CLOSERS:
+        return None
+    depth = len(tokens[-1].text)
+    brackets = []
+    for index in range(len(tokens) - 2, -1, -1):
+        token = tokens[index]
+        if token.text in OPENING_FOR:
+            brackets.append(OPENING_FOR[token.text])
+        elif brackets:
+            if token.text == brackets[-1]:
+                brackets.pop()
+        elif token.text in ANGLE_CLOSERS:
+            depth += len(token.text)
+        elif token.text in ANGLE_OPENERS:
+            depth -= len(token.text)
+            if depth <= 0:
+                if depth == 0 and index and tokens[index - 1].kind == "identifier":
+                    return index
+                return None
+        elif token.kind not in {"identifier", "string", "number", "template"} and token.text not in TYPE_OPERATORS:
+            return None
+    return None
+
+
+def follows_type_assertion(tokens, opener):
+    name = opener - 1
+    while name >= 2 and tokens[name - 1].text == "." and tokens[name - 2].kind == "identifier":
+        name -= 2
+    return (name > 0 and tokens[name - 1].text in {"as", "satisfies"}
+            and (name < 2 or tokens[name - 2].text not in {".", "?."}))
+
+
 class Lexer:
-    def __init__(self, source, jsx):
+    def __init__(self, source, jsx, typescript):
         self.source = source
         self.jsx = jsx
+        self.typescript = typescript
         self.pos = 0
 
     def quoted(self, quote, regexp=False):
@@ -124,6 +163,20 @@ class Lexer:
                 self.pos += 1
         raise SyntaxError("Unterminated JSX element")
 
+    def regex(self, tokens):
+        start = self.pos
+        opener = type_argument_opener(tokens) if self.typescript else None
+        if opener is not None and follows_type_assertion(tokens, opener):
+            return False
+        try:
+            self.quoted("/", regexp=True)
+        except SyntaxError:
+            if opener is None:
+                raise
+            self.pos = start
+            return False
+        return True
+
     def code(self, until=None):
         tokens, stack = [], []
         source = self.source
@@ -154,8 +207,7 @@ class Lexer:
             elif char == "`":
                 fields = self.template()
                 kind = "template"
-            elif char == "/" and regex_prefix:
-                self.quoted(char, regexp=True)
+            elif char == "/" and regex_prefix and self.regex(tokens):
                 kind = "regex"
             elif match := OPERATORS.match(source, start):
                 self.pos = match.end()
@@ -195,7 +247,8 @@ class Lexer:
 
 
 def tokenize_source(source, path):
-    return Lexer(source, "." + path.rsplit(".", 1)[-1].lower() in JSX_SUFFIXES).code()
+    suffix = "." + path.rsplit(".", 1)[-1].lower()
+    return Lexer(source, suffix in JSX_SUFFIXES, suffix in TYPESCRIPT_SUFFIXES).code()
 
 
 def contains_jsx(tokens):
